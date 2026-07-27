@@ -1,0 +1,77 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg18
+    environment:
+      POSTGRES_DB: codegraph
+      POSTGRES_USER: codegraph
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_dev_only}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U codegraph -d codegraph"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+
+  # Application services. Start infra only with `docker compose up -d postgres redis`;
+  # add `--profile app` to also run the API and worker from the Dockerfile.
+  api:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    entrypoint: ["sh", "docker/entrypoint.sh"]
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: postgresql+psycopg://codegraph:${POSTGRES_PASSWORD:-local_dev_only}@postgres:5432/codegraph
+      REDIS_URL: redis://redis:6379/0
+      SCAN_EXECUTOR: celery
+      REPOSITORY_ROOT: /app/data/repositories
+      LLM_ENABLED: ${LLM_ENABLED:-false}
+      LLM_PROVIDER: ${LLM_PROVIDER:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_SOURCE_POLICY: ${LLM_SOURCE_POLICY:-METADATA_ONLY}
+      API_KEYS: ${API_KEYS:-}
+    ports:
+      - "8000:8000"
+    volumes:
+      - repo_data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  worker:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    command: ["uv", "run", "--no-sync", "celery", "-A", "apps.worker.celery_app:celery_app", "worker", "--loglevel=INFO", "--concurrency=2"]
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      DATABASE_URL: postgresql+psycopg://codegraph:${POSTGRES_PASSWORD:-local_dev_only}@postgres:5432/codegraph
+      REDIS_URL: redis://redis:6379/0
+      REPOSITORY_ROOT: /app/data/repositories
+    volumes:
+      - repo_data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+volumes:
+  postgres_data:
+  redis_data:
+  repo_data:

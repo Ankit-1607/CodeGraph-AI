@@ -1,0 +1,112 @@
+# REST API
+
+Base path: `/api/v1`. Interactive documentation with full request/response schemas is served at
+`/docs` (OpenAPI). All ids are UUIDs. Errors use one shape:
+
+```json
+{"error": {"code": "SYMBOL_NOT_FOUND", "message": "..."}}
+```
+
+| Status | Codes |
+|---|---|
+| 400 | `INGESTION_ERROR`, `UNSAFE_PATH`, `TOOL_INPUT_INVALID`, other domain errors |
+| 401 | `UNAUTHORIZED` (when `API_KEYS` is configured and `X-API-Key` is missing/invalid) |
+| 404 | `REPOSITORY_NOT_FOUND`, `REVISION_NOT_FOUND`, `SYMBOL_NOT_FOUND`, `NOT_FOUND` |
+| 422 | request validation (FastAPI) |
+| 429 | `RATE_LIMITED` (reasoning endpoints) |
+| 502 | `LLM_PROVIDER_ERROR`, `LLM_TIMEOUT`, `LLM_RATE_LIMITED`, `LLM_AUTH_ERROR`, `LLM_INVALID_OUTPUT`, `LLM_REFUSED` |
+| 503 | `LLM_DISABLED` (deterministic endpoints keep working) |
+| 500 | `INTERNAL_ERROR` (details only in server logs) |
+
+Every response carries an `X-Request-Id` header (echoed if supplied).
+
+## Revision scoping
+
+Endpoints that read analysis data accept an optional `revision_id`. Without it the repository's
+`ACTIVE` revision is used; an unknown or foreign revision returns 404 — there is no silent fallback.
+Responses include `repository_id` and `revision_id` (and `commit_sha` where relevant).
+
+## Repositories and scans
+
+| Method | Path | Notes |
+|---|---|---|
+| `POST` | `/repositories` | body `{url, branch}` (https only, no credentials) **or** `{local_path}` (requires `ALLOW_LOCAL_REPOSITORY_PATHS=true`). 201. |
+| `GET` | `/repositories` · `/repositories/{id}` | includes `active_revision_id` |
+| `GET` | `/repositories/{id}/revisions` | newest first; `state ∈ BUILDING/ACTIVE/FAILED/SUPERSEDED` |
+| `POST` | `/repositories/{id}/scans` | 202 `{analysis_run_id, status: "QUEUED"}`; executed by background task or Celery |
+| `GET` | `/repositories/{id}/analysis-runs` · `/analysis-runs/{run_id}` | `status`, `stage`, sanitized error, `stats` (files, symbols by kind, call resolution counts, edges by type, findings, chunks, embeddings reused, git commits) |
+
+The scan ID returned by `POST` is the one attached to the revision. A claimed scan becomes
+`RUNNING` before source preparation. A second API scan for the same repository is rejected while
+one is queued or running. Stage updates during indexing are committed with the scan, not streamed.
+
+## Symbols (deterministic)
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` | `/repositories/{id}/symbols` | filters `q` (name/qualified-name substring), `kind` (repeatable), `file_path`, pagination `limit/offset` |
+| `GET` | `/repositories/{id}/symbols/{symbol_id}` | `symbol_id` may be a stable symbol id or a symbol-version id |
+| `GET` | `…/symbols/{symbol_id}/source` | stored source, `context_lines ≤ 50` |
+| `GET` | `…/symbols/{symbol_id}/dependencies` | `callers`, `callees` (CALLS), `dependencies`, `dependents` (dependency policy), `reference_status_counts`, `edge_policy` |
+| `GET` | `…/symbols/{symbol_id}/transitive` | `direction=OUTGOING|INCOMING`, `depth ≤ 6`, `edge_types`, `limit ≤ 500`, `truncated` |
+| `GET` | `…/symbols/{symbol_id}/path?to={symbol_id}` | shortest dependency path |
+| `GET` | `…/symbols/{symbol_id}/impact` | `depth ≤ 6`; `direct` / `transitive` affected symbols with the introducing edge and path; disclaimer |
+
+Each relationship carries `edge_type`, `resolution_status`, `confidence`, `depth`, both
+endpoints, and the call-site location (`site_file_path`, `site_start_line`, `site_end_line`).
+
+## Architecture (deterministic)
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` | `/repositories/{id}/architecture` | type metrics (`top`), package metrics, cycles, `edge_policy`, `definitions`, `algorithm_version` |
+| `GET` | `/repositories/{id}/coupling` | same payload sorted by `fan_in + fan_out` |
+| `GET` | `/repositories/{id}/cycles` | type- and package-level strongly connected components |
+
+See [graph-model.md](../architecture/graph-model.md) for metric definitions.
+
+## Search, findings, Git (deterministic)
+
+| Method | Path | Notes |
+|---|---|---|
+| `POST` | `/repositories/{id}/search` | `{query, revision_id?, limit ≤ 50, expand_graph}` → ranked `hits` (lexical/vector provenance, RRF score) and graph `expansions`; `strategy_version` |
+| `GET` | `/repositories/{id}/findings` | filters `symbol_id`, `severity` (repeatable); deterministic analyzer output only |
+| `GET` | `/repositories/{id}/git-hotspots` | `since_days`, `limit`; change count, churn, authors, complexity findings, score + `definitions` |
+| `GET` | `/repositories/{id}/git-history?path=` | commits touching a path |
+
+## Reasoning (LLM; requires `LLM_ENABLED=true`)
+
+All reasoning endpoints return the same `AnswerResponse`:
+
+```json
+{
+  "answer_id": "...", "repository_id": "...", "revision_id": "...", "commit_sha": "...",
+  "task_type": "DEPENDENCY_EXPLANATION", "status": "COMPLETED | INSUFFICIENT_EVIDENCE | NEEDS_CLARIFICATION",
+  "routing": {"task_type": "...", "reason": "..."},
+  "answer": {"summary": "...", "sections": [{"heading": "...", "content": "...", "evidence_ids": ["ev-edge-3"], "kind": "INTERPRETATION"}],
+             "limitations": ["..."], "confidence": "MEDIUM"},
+  "evidence_references": [{"evidence_id": "ev-edge-3", "type": "DEPENDENCY_EDGE", "symbol": "...", "file_path": "...", "start_line": 22, "end_line": 22}],
+  "evidence_packet": null,
+  "validation": {"valid": true, "warnings": [], "dropped_evidence_ids": [], "downgraded_sections": [], "rejected_findings": []},
+  "model_metadata": {"provider": "openai", "model": "...", "prompt_version": "dependency_explanation_v1+shared_system_v1",
+                     "input_tokens": 0, "output_tokens": 0, "provider_latency_ms": 0, "total_latency_ms": 0, "tool_calls": 6}
+}
+```
+
+Set `include_evidence_packet: true` to receive the full packet the model saw.
+
+| Method | Path | Body |
+|---|---|---|
+| `POST` | `…/symbols/{symbol_id}/explanations/dependencies` | `{revision_id?, secondary_symbol_id?, depth ≤ 4, include_callers, question?, include_evidence_packet}` |
+| `POST` | `…/symbols/{symbol_id}/explanations/symbol` | `{revision_id?, question?, include_evidence_packet}` |
+| `POST` | `…/symbols/{symbol_id}/explanations/impact` | `{revision_id?, depth ≤ 4, question?, include_evidence_packet}` |
+| `POST` | `/repositories/{id}/explanations/architecture` | `{revision_id?, question?, include_evidence_packet}` |
+| `POST` | `…/symbols/{symbol_id}/reviews` | `{revision_id?, question?, include_evidence_packet}` → `answer.findings[]` (evidence-linked, `hypothesis` flag) |
+| `POST` | `/repositories/{id}/questions` | `{question, revision_id?, target_symbol_id?, secondary_symbol_id?, include_evidence_packet}`; routed to dependency / symbol / architecture / impact / review / discovery / history |
+
+## Authentication and limits
+
+- When `API_KEYS` is set, every `/api/v1` request must send `X-API-Key` (constant-time compare).
+- Reasoning endpoints are rate limited per key/IP (`LLM_RATE_LIMIT_PER_MINUTE`, default 30).
+- Traversal depth, result counts, snippet sizes and evidence budgets are capped server-side.
+- No endpoint executes repository code or writes to analyzed repositories.

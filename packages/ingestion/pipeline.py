@@ -1,0 +1,539 @@
+"""Full-scan pipeline: local repository -> parse -> resolve -> persist -> publish revision."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from sqlalchemy.orm import Session, sessionmaker
+
+from packages.core.config import Settings, get_settings
+from packages.core.enums import (
+    AnalysisRunStatus,
+    AnalysisStage,
+    EdgeType,
+    Language,
+    ParseStatus,
+    ResolutionStatus,
+    SymbolKind,
+)
+from packages.core.exceptions import IngestionError
+from packages.core.models.ccim import ParsedFile, ParseDiagnostic
+from packages.ingestion.git import inspect_git
+from packages.ingestion.scanner import (
+    DiscoveredFile,
+    discover_files,
+    read_source,
+    resolve_repository_root,
+)
+from packages.parsers.registry import get_parser_for_language
+from packages.resolvers.base import SymbolKey
+from packages.resolvers.java.hybrid_resolver import JavaSemanticResolver
+from packages.storage.database import get_session_factory
+from packages.storage.models.core import EdgeRow, FileRow, SymbolReferenceRow, SymbolVersionRow
+from packages.storage.repositories.core import (
+    AnalysisRunStore,
+    EdgeStore,
+    FileStore,
+    ReferenceStore,
+    RepositoryStore,
+    RevisionStore,
+    SymbolStore,
+)
+
+logger = logging.getLogger(__name__)
+
+_SOURCE_KINDS = {
+    SymbolKind.CLASS,
+    SymbolKind.INTERFACE,
+    SymbolKind.ENUM,
+    SymbolKind.METHOD,
+    SymbolKind.CONSTRUCTOR,
+    SymbolKind.FIELD,
+}
+
+
+@dataclass
+class ScanSummary:
+    repository_id: uuid.UUID
+    repository_name: str
+    analysis_run_id: uuid.UUID
+    revision_id: uuid.UUID
+    commit_sha: str | None
+    status: AnalysisRunStatus
+    stats: dict[str, object] = field(default_factory=dict)
+    error: str | None = None
+
+    def format(self) -> str:
+        s = self.stats
+        lines = [
+            f"Repository scanned: {self.repository_name}",
+            f"Repository id: {self.repository_id}",
+            f"Revision: {self.commit_sha or self.revision_id}",
+            f"Revision id: {self.revision_id}",
+            f"Files discovered: {s.get('files_discovered', 0)}",
+            f"Files skipped: {s.get('files_skipped', 0)}",
+            f"Java files parsed: {s.get('files_parsed', 0)} "
+            f"(partial: {s.get('files_partial', 0)}, failed: {s.get('files_failed', 0)})",
+            f"Classes: {s.get('classes', 0)}",
+            f"Interfaces: {s.get('interfaces', 0)}",
+            f"Methods: {s.get('methods', 0)}",
+            f"Fields: {s.get('fields', 0)}",
+            f"Imports: {s.get('imports', 0)}",
+            f"Call sites: {s.get('call_sites', 0)}",
+            f"Resolved calls: {s.get('resolved_calls', 0)}",
+            f"Ambiguous calls: {s.get('ambiguous_calls', 0)}",
+            f"Unresolved calls: {s.get('unresolved_calls', 0)}",
+            f"External calls: {s.get('external_calls', 0)}",
+            f"Edges persisted: {s.get('edges', 0)} {s.get('edges_by_type', {})}",
+            f"Duration: {s.get('duration_seconds', 0)}s",
+            f"Analysis status: {self.status}",
+        ]
+        if self.error:
+            lines.append(f"Error: {self.error}")
+        return "\n".join(lines)
+
+
+def scan_local_repository(
+    path: str | Path,
+    *,
+    name: str | None = None,
+    repository_id: uuid.UUID | None = None,
+    run_id: uuid.UUID | None = None,
+    session_factory: sessionmaker[Session] | None = None,
+    settings: Settings | None = None,
+) -> ScanSummary:
+    settings = settings or get_settings()
+    factory = session_factory or get_session_factory()
+    root = resolve_repository_root(path)
+    git = inspect_git(root)
+
+    # Commit the run and BUILDING revision so their state is visible during the scan.
+    with factory() as s:
+        repos = RepositoryStore(s)
+        if repository_id is not None:
+            repo = repos.get(repository_id)
+        else:
+            repo = repos.find_by_local_path(str(root)) or repos.create(
+                name or root.name,
+                remote_url=git.remote_url,
+                default_branch=git.branch_name,
+                local_path=str(root),
+            )
+        runs = AnalysisRunStore(s)
+        if run_id is None:
+            run = runs.create(repo.id)
+            runs.start(run, AnalysisStage.DISCOVERY)
+        else:
+            run = runs.get(run_id)
+            if run is None or run.repository_id != repo.id or run.status != AnalysisRunStatus.RUNNING:
+                raise IngestionError("scan requires a claimed analysis run for this repository")
+        revision = RevisionStore(s).create(
+            repo.id, commit_sha=git.commit_sha, branch_name=git.branch_name, analysis_run_id=run.id
+        )
+        run.revision_id = revision.id
+        s.commit()
+        repo_id, repo_name, run_id, rev_id = repo.id, repo.name, run.id, revision.id
+
+    started = time.perf_counter()
+    try:
+        with factory() as s:
+            run = AnalysisRunStore(s).get(run_id)
+            assert run is not None
+            stats = _execute(s, run, repo_id, rev_id, root, settings)
+            stats["duration_seconds"] = round(time.perf_counter() - started, 3)
+            RevisionStore(s).publish(RevisionStore(s).get(rev_id))
+            AnalysisRunStore(s).succeed(run, stats)
+            s.commit()
+        return ScanSummary(repo_id, repo_name, run_id, rev_id, git.commit_sha, AnalysisRunStatus.SUCCEEDED, stats)
+    except Exception as exc:  # noqa: BLE001 - failure must be recorded, then surfaced
+        logger.exception("scan.failed", extra={"repository_id": str(repo_id), "revision_id": str(rev_id)})
+        with factory() as s:
+            RevisionStore(s).mark_failed(RevisionStore(s).get(rev_id))
+            run = AnalysisRunStore(s).get(run_id)
+            if run is not None:
+                AnalysisRunStore(s).fail(run, type(exc).__name__, str(exc))
+            s.commit()
+        return ScanSummary(
+            repo_id, repo_name, run_id, rev_id, git.commit_sha, AnalysisRunStatus.FAILED, {}, error=str(exc)
+        )
+
+
+# -- stages --------------------------------------------------------------------------------
+
+
+def _execute(
+    session: Session, run, repo_id: uuid.UUID, rev_id: uuid.UUID, root: Path, settings: Settings
+) -> dict[str, object]:
+    runs = AnalysisRunStore(session)
+    timings: dict[str, float] = {}
+    stage_started = time.perf_counter()
+
+    def mark(stage: str) -> None:
+        nonlocal stage_started
+        now = time.perf_counter()
+        timings[stage] = round(now - stage_started, 3)
+        stage_started = now
+
+    discovery = discover_files(
+        root, max_file_size_bytes=settings.max_file_size_bytes, max_files=settings.max_repository_files
+    )
+    stats: dict[str, object] = {
+        "files_discovered": len(discovery.files),
+        "files_skipped": len(discovery.skipped),
+        "files_seen": discovery.total_seen,
+    }
+    stats["incremental"] = _diff_against_previous(session, repo_id, rev_id, discovery.files)
+    mark("discovery")
+
+    runs.set_stage(run, AnalysisStage.PARSING)
+    parsed: list[tuple[DiscoveredFile, ParsedFile, str]] = []
+    for f in discovery.files:
+        source = read_source(f)
+        parsed.append((f, _parse(f, source), source))
+    stats["files_parsed"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.SUCCESS)
+    stats["files_partial"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.PARTIAL)
+    stats["files_failed"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.FAILED)
+
+    file_rows = _persist_files(session, repo_id, rev_id, parsed)
+    key_to_version = _persist_symbols(session, repo_id, rev_id, parsed, file_rows, settings)
+    for kind, label in (
+        (SymbolKind.CLASS, "classes"),
+        (SymbolKind.INTERFACE, "interfaces"),
+        (SymbolKind.ENUM, "enums"),
+        (SymbolKind.METHOD, "methods"),
+        (SymbolKind.CONSTRUCTOR, "constructors"),
+        (SymbolKind.FIELD, "fields"),
+    ):
+        stats[label] = sum(1 for _, p, _ in parsed if p is not None for s in p.symbols if s.kind is kind)
+    stats["imports"] = sum(len(p.imports) for _, p, _ in parsed)
+    mark("parsing")
+
+    runs.set_stage(run, AnalysisStage.RESOLVING)
+    resolver = JavaSemanticResolver(
+        mode=settings.java_resolver_mode,
+        jar_path=settings.java_resolver_jar,
+        timeout_seconds=settings.java_resolver_timeout_seconds,
+        max_files=settings.java_resolver_max_files,
+        max_source_bytes=settings.java_resolver_max_source_bytes,
+    )
+    resolution = resolver.resolve(
+        [p for _, p, _ in parsed],
+        sources={f.path: source for f, _, source in parsed},
+    )
+    stats["resolution"] = resolution.status_counts()
+    stats["resolver_name"] = resolution.resolver_name
+    stats["resolver_version"] = resolution.resolver_version
+    stats["resolver_warnings"] = resolution.warnings
+    mark("resolving")
+
+    runs.set_stage(run, AnalysisStage.GRAPH)
+    edge_stats = _persist_references_and_edges(session, rev_id, parsed, file_rows, key_to_version, resolution)
+    stats.update(edge_stats)
+    mark("graph")
+
+    for stage, step in _POST_GRAPH_STEPS:
+        runs.set_stage(run, stage)
+        stats.update(step(session, repo_id, rev_id, root, settings))
+        mark(stage.value.lower())
+
+    runs.set_stage(run, AnalysisStage.PUBLISHING)
+    stats["stage_seconds"] = timings
+    return stats
+
+
+def _diff_against_previous(
+    session: Session, repo_id: uuid.UUID, rev_id: uuid.UUID, files: list[DiscoveredFile]
+) -> dict[str, object]:
+    """Content-hash diff against the previously active revision (foundation for incremental work)."""
+    previous = RevisionStore(session).get_active(repo_id)
+    if previous is None or previous.id == rev_id:
+        return {"previous_revision_id": None, "changed": len(files), "unchanged": 0, "added": len(files), "removed": 0}
+    old = FileStore(session).hash_map(previous.id)
+    new = {f.path: f.content_hash for f in files}
+    added = [p for p in new if p not in old]
+    removed = [p for p in old if p not in new]
+    changed = [p for p in new if p in old and old[p] != new[p]]
+    unchanged = len(new) - len(added) - len(changed)
+    return {
+        "previous_revision_id": str(previous.id),
+        "added": len(added),
+        "removed": len(removed),
+        "changed": len(changed),
+        "unchanged": unchanged,
+        "changed_paths": (added + changed)[:50],
+    }
+
+
+def _index_revision(
+    session: Session, repo_id: uuid.UUID, rev_id: uuid.UUID, root: Path, settings: Settings
+) -> dict[str, object]:
+    if not settings.embeddings_enabled:
+        return {"chunks": 0, "embeddings": 0}
+    from packages.chunking import build_chunks, persist_chunks
+    from packages.embeddings import build_embedding_provider, embed_chunks
+    from packages.graph.loader import load_revision_graph
+
+    graph = load_revision_graph(session, rev_id)
+    files = FileStore(session)
+    versions = list(SymbolStore(session).list_versions(rev_id))
+    chunks = build_chunks(versions, graph, files.path_map(rev_id), files.package_map(rev_id))
+    rows = persist_chunks(session, repo_id, rev_id, chunks)
+    provider = build_embedding_provider(settings)
+    result = embed_chunks(session, provider, repo_id, rev_id, rows, batch_size=settings.embedding_batch_size)
+    return {"chunks": len(rows), "embedding_model": provider.model_name, **result}
+
+
+def _static_analysis(
+    session: Session, repo_id: uuid.UUID, rev_id: uuid.UUID, root: Path, settings: Settings
+) -> dict[str, object]:
+    try:
+        from packages.static_analysis import analyze_revision
+    except ImportError:
+        return {}
+    return analyze_revision(session, repo_id, rev_id)
+
+
+def _git_history(
+    session: Session, repo_id: uuid.UUID, rev_id: uuid.UUID, root: Path, settings: Settings
+) -> dict[str, object]:
+    if not settings.git_history_enabled:
+        return {}
+    try:
+        from packages.git_intelligence import index_history
+    except ImportError:
+        return {}
+    return index_history(session, repo_id, root, max_commits=settings.git_max_commits)
+
+
+_POST_GRAPH_STEPS = (
+    (AnalysisStage.STATIC_ANALYSIS, _static_analysis),
+    (AnalysisStage.INDEXING, _index_revision),
+    (AnalysisStage.GIT_HISTORY, _git_history),
+)
+
+
+def _parse(f: DiscoveredFile, source: str) -> ParsedFile:
+    parser = get_parser_for_language(f.language)
+    if parser is None:
+        return ParsedFile(path=f.path, language=f.language, parse_status=ParseStatus.SKIPPED)
+    try:
+        return parser.parse(source, f.path)
+    except Exception as exc:  # noqa: BLE001 - one bad file must not fail the scan
+        logger.warning("parse.failed", extra={"path": f.path, "error": str(exc)})
+        return ParsedFile(
+            path=f.path,
+            language=f.language,
+            parse_status=ParseStatus.FAILED,
+            diagnostics=[ParseDiagnostic(message=f"parser crashed: {type(exc).__name__}")],
+            parser_name=parser.name,
+            parser_version=parser.version,
+        )
+
+
+def _persist_files(
+    session: Session, repo_id: uuid.UUID, rev_id: uuid.UUID, parsed: list[tuple[DiscoveredFile, ParsedFile, str]]
+) -> dict[str, FileRow]:
+    rows: dict[str, FileRow] = {}
+    for f, p, source in parsed:
+        rows[f.path] = FileRow(
+            repository_id=repo_id,
+            revision_id=rev_id,
+            path=f.path,
+            language=f.language.value,
+            content_hash=f.content_hash,
+            size_bytes=f.size_bytes,
+            line_count=p.line_count,
+            parse_status=p.parse_status.value,
+            package=p.package,
+            content=source,
+            diagnostics=[d.model_dump(mode="json") for d in p.diagnostics] or None,
+        )
+    FileStore(session).add_all(rows.values())
+    return rows
+
+
+def _persist_symbols(
+    session: Session,
+    repo_id: uuid.UUID,
+    rev_id: uuid.UUID,
+    parsed: list[tuple[DiscoveredFile, ParsedFile, str]],
+    file_rows: dict[str, FileRow],
+    settings: Settings,
+) -> dict[SymbolKey, SymbolVersionRow]:
+    wanted: dict[str, SymbolKind] = {}
+    key_to_stable: dict[SymbolKey, str] = {}
+    for f, p, _ in parsed:
+        for sym in p.symbols:
+            stable = f"{p.language.value}:{sym.kind.value}:{sym.qualified_name}"
+            n = 2
+            while stable in wanted:  # duplicate FQN within one revision (e.g. erased overloads)
+                stable = f"{p.language.value}:{sym.kind.value}:{sym.qualified_name}#{n}"
+                n += 1
+            wanted[stable] = sym.kind
+            key_to_stable[(f.path, sym.local_id)] = stable
+
+    language = next((p.language.value for _, p, _ in parsed), Language.JAVA.value)
+    symbols = SymbolStore(session).get_or_create_symbols(repo_id, language, wanted)
+
+    versions: dict[SymbolKey, SymbolVersionRow] = {}
+    for f, p, source in parsed:
+        lines = source.splitlines()
+        for sym in p.symbols:
+            key = (f.path, sym.local_id)
+            text = None
+            if sym.kind in _SOURCE_KINDS:
+                text = "\n".join(lines[sym.location.start_line - 1 : sym.location.end_line])
+                if len(text) > settings.max_symbol_source_chars:
+                    text = text[: settings.max_symbol_source_chars]
+            versions[key] = SymbolVersionRow(
+                id=uuid.uuid4(),
+                symbol_id=symbols[key_to_stable[key]].id,
+                revision_id=rev_id,
+                file_id=file_rows[f.path].id,
+                name=sym.name,
+                qualified_name=sym.qualified_name,
+                signature=sym.signature,
+                kind=sym.kind.value,
+                visibility=sym.visibility,
+                start_line=sym.location.start_line,
+                end_line=sym.location.end_line,
+                start_column=sym.location.start_column,
+                end_column=sym.location.end_column,
+                content_hash=hashlib.sha256(text.encode("utf-8")).hexdigest() if text is not None else None,
+                source_text=text,
+                metadata_={
+                    "modifiers": sym.modifiers,
+                    "type_text": sym.type_text,
+                    "parameter_types": sym.parameter_types,
+                    "extends": sym.extends,
+                    "implements": sym.implements,
+                    **{k: v for k, v in sym.metadata.items() if k != "local_types"},
+                },
+            )
+    for f, p, _ in parsed:
+        for sym in p.symbols:
+            if sym.parent_local_id:
+                parent = versions.get((f.path, sym.parent_local_id))
+                if parent is not None:
+                    versions[(f.path, sym.local_id)].parent_symbol_version_id = parent.id
+    SymbolStore(session).add_versions(versions.values())
+    return versions
+
+
+def _persist_references_and_edges(
+    session: Session,
+    rev_id: uuid.UUID,
+    parsed: list[tuple[DiscoveredFile, ParsedFile, str]],
+    file_rows: dict[str, FileRow],
+    versions: dict[SymbolKey, SymbolVersionRow],
+    resolution,
+) -> dict[str, object]:
+    resolved_by_key = {(r.file_path, r.reference_index): r for r in resolution.references}
+    ref_rows: list[SymbolReferenceRow] = []
+    edge_rows: list[EdgeRow] = []
+    seen_edges: set[tuple[uuid.UUID, uuid.UUID, str, uuid.UUID | None]] = set()
+    call_stats = {
+        "call_sites": 0,
+        "resolved_calls": 0,
+        "ambiguous_calls": 0,
+        "unresolved_calls": 0,
+        "external_calls": 0,
+    }
+
+    def add_edge(
+        src: uuid.UUID,
+        dst: uuid.UUID,
+        edge_type: EdgeType,
+        status: ResolutionStatus,
+        confidence: float | None,
+        ref_id: uuid.UUID | None,
+        meta: dict | None,
+    ) -> None:
+        sig = (src, dst, edge_type.value, ref_id)
+        if sig in seen_edges:
+            return
+        seen_edges.add(sig)
+        edge_rows.append(
+            EdgeRow(
+                revision_id=rev_id,
+                source_symbol_version_id=src,
+                target_symbol_version_id=dst,
+                edge_type=edge_type.value,
+                resolution_status=status.value,
+                confidence=confidence,
+                reference_id=ref_id,
+                metadata_=meta,
+            )
+        )
+
+    # CONTAINS from declaration structure.
+    for sv in versions.values():
+        if sv.parent_symbol_version_id is not None:
+            add_edge(sv.parent_symbol_version_id, sv.id, EdgeType.CONTAINS, ResolutionStatus.RESOLVED, 1.0, None, None)
+
+    for f, p, _ in parsed:
+        file_row = file_rows[f.path]
+        top_level = [versions[(f.path, s.local_id)] for s in p.symbols if s.parent_local_id is None]
+        for i, ref in enumerate(p.references):
+            res = resolved_by_key.get((f.path, i))
+            status = res.status if res else ResolutionStatus.NOT_ATTEMPTED
+            source_sv = versions.get((f.path, ref.source_local_id)) if ref.source_local_id else None
+            target_sv = versions.get(res.target) if (res and res.target) else None
+            evidence = dict(res.evidence) if res else {}
+            if res and res.candidates:
+                evidence["candidates"] = [str(versions[c].id) for c in res.candidates if c in versions]
+            row = SymbolReferenceRow(
+                id=uuid.uuid4(),
+                revision_id=rev_id,
+                file_id=file_row.id,
+                source_symbol_version_id=source_sv.id if source_sv else None,
+                target_symbol_version_id=target_sv.id if target_sv else None,
+                reference_kind=ref.reference_kind.value,
+                text=ref.text[:4000],
+                resolution_status=status.value,
+                confidence=res.confidence if res else None,
+                start_line=ref.location.start_line,
+                end_line=ref.location.end_line,
+                start_column=ref.location.start_column,
+                end_column=ref.location.end_column,
+                resolver_name=resolution.resolver_name if res else None,
+                resolver_version=resolution.resolver_version if res else None,
+                evidence={**evidence, "member": ref.member_name, "receiver": ref.receiver_text} or None,
+            )
+            ref_rows.append(row)
+            if ref.reference_kind.value == "CALL":
+                call_stats["call_sites"] += 1
+                bucket = {
+                    ResolutionStatus.RESOLVED: "resolved_calls",
+                    ResolutionStatus.AMBIGUOUS: "ambiguous_calls",
+                    ResolutionStatus.EXTERNAL: "external_calls",
+                }.get(status, "unresolved_calls")
+                call_stats[bucket] += 1
+            if (
+                target_sv is not None
+                and res is not None
+                and res.edge_type is not None
+                and status is ResolutionStatus.RESOLVED
+            ):
+                if res.edge_type is EdgeType.IMPORTS:
+                    for sv in top_level:
+                        add_edge(sv.id, target_sv.id, EdgeType.IMPORTS, status, res.confidence, row.id, None)
+                elif source_sv is not None:
+                    add_edge(source_sv.id, target_sv.id, res.edge_type, status, res.confidence, row.id, None)
+
+    for d in resolution.derived_edges:
+        src, dst = versions.get(d.source), versions.get(d.target)
+        if src is not None and dst is not None:
+            add_edge(src.id, dst.id, d.edge_type, ResolutionStatus.RESOLVED, d.confidence, None, dict(d.evidence))
+
+    ReferenceStore(session).add_all(ref_rows)
+    EdgeStore(session).add_all(edge_rows)
+    by_type: dict[str, int] = {}
+    for e in edge_rows:
+        by_type[e.edge_type] = by_type.get(e.edge_type, 0) + 1
+    return {**call_stats, "references": len(ref_rows), "edges": len(edge_rows), "edges_by_type": by_type}

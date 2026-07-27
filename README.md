@@ -1,0 +1,173 @@
+# CodeGraph AI
+
+AI-powered codebase intelligence and architecture analysis platform.
+
+Deterministic code intelligence first (parsing, semantic resolution, dependency graph,
+PostgreSQL persistence); retrieval second; evidence-grounded LLM reasoning last.
+
+```text
+Repository → Tree-sitter → CCIM → PostgreSQL → Dependency graph → Retrieval
+          → Evidence packet → LLM (typed tools, strict schema) → Citation validation → Answer
+```
+
+- Architecture: [docs/architecture/overview.md](docs/architecture/overview.md),
+  [graph model & metrics](docs/architecture/graph-model.md), [database](docs/architecture/database.md),
+  [LLM layer](docs/architecture/llm-layer.md)
+- API reference: [docs/api/README.md](docs/api/README.md)
+- Specifications (kept outside this tree): `CODEGRAPH_AI_MASTER_PROJECT_SPEC.md`,
+  `CODEGRAPH_AI_LLM_IMPLEMENTATION_ROADMAP.md`
+
+## Capabilities
+
+| Area | What works today |
+|---|---|
+| Ingestion | Local repositories (CLI / dev API), remote `https` Git clones (validated URL, shallow, no hooks), ignore rules, size/count limits, symlink and path-traversal protection |
+| Parsing | Java via Tree-sitter: packages, imports, classes/interfaces/enums/records, methods, constructors, fields, call sites, inheritance, partial parses with diagnostics |
+| Resolution | Composite Java resolver: JavaParser Symbol Solver worker (optional, versioned JSON) plus lexical/import fallback; explicit `RESOLVED` / `AMBIGUOUS` / `UNRESOLVED` / `EXTERNAL`, overloads and source provenance |
+| Storage | PostgreSQL (pgvector image) via SQLAlchemy 2 + Alembic; revision-scoped files, symbols, symbol versions, references, edges, findings, chunks, embeddings, Git history, LLM telemetry |
+| Graph | Callers/callees, direct/transitive dependencies and dependents, shortest dependency path, bounded impact analysis, fan-in/out, PageRank, betweenness, Ca/Ce/instability, cycles (type and package level) |
+| Retrieval | Lexical + vector search fused with Reciprocal Rank Fusion, graph expansion, structure-aware chunks, deterministic local embeddings (or OpenAI) |
+| Static analysis | Custom Tree-sitter Java rules (complexity, method length, parameters, empty catch, god class, cyclic dependency, syntax errors) normalized into findings |
+| Git intelligence | Commit/file-change indexing, change frequency, churn, hotspots |
+| LLM reasoning | Dependency, symbol, architecture, impact, discovery, review and history explanations — provider abstraction (OpenAI over httpx, fake for tests), typed read-only tool registry, bounded evidence packets, strict JSON schema output, citation validation, source-transmission policy, telemetry |
+| Operations | Request ids, optional API-key auth, rate limiting on reasoning endpoints, Dockerfile + Compose (API, worker, PostgreSQL, Redis), CI (lint, tests, migrations against PostgreSQL) |
+
+## Prerequisites
+
+- Python 3.12+ (3.14 is used for development; see `.python-version`)
+- [uv](https://docs.astral.sh/uv/) — `python -m pip install --user uv`
+- Git
+- PostgreSQL 16+ (Docker Compose provided; a native install also works). Tests use in-memory SQLite.
+- Docker (optional; needed for `docker compose`)
+- JDK 17+ and Maven 3.9+ (optional; required only to build the JavaParser Symbol Solver worker; Docker builds it and includes a headless JRE)
+
+## Quick start
+
+```bash
+uv sync                                   # creates .venv, installs the project (editable)
+cp .env.example .env                      # set DATABASE_URL (and LLM_* if you want explanations)
+docker compose up -d postgres redis       # or point DATABASE_URL at your own PostgreSQL
+uv run alembic upgrade head               # create the schema
+
+# Optional: enable compiler-backed Java call resolution
+mvn -f packages/resolvers/java/worker/pom.xml -DskipTests package
+# Default JAVA_RESOLVER_MODE=auto uses the worker when the jar exists; otherwise lexical fallback.
+# JAVA_RESOLVER_MAX_FILES / JAVA_RESOLVER_MAX_SOURCE_BYTES bound worker staging; strict mode errors, auto falls back.
+
+# Index a local Java repository and print the scan summary
+uv run python scripts/scan_local_repo.py ./path/to/java-project
+
+# Run the API
+uv run uvicorn apps.api.main:app --reload
+```
+
+- `GET http://127.0.0.1:8000/health` → `{"status":"ok"}`
+- `http://127.0.0.1:8000/docs` → OpenAPI UI
+
+If `uv` is not on your `PATH`, use `python -m uv <command>`.
+
+### Ask the first question
+
+```bash
+REPO=<repository_id from the scan output>
+# find a symbol
+curl "localhost:8000/api/v1/repositories/$REPO/symbols?q=OrderService&kind=CLASS"
+# deterministic facts (no LLM involved)
+curl "localhost:8000/api/v1/repositories/$REPO/symbols/<symbol_id>/dependencies"
+# evidence-grounded explanation (requires LLM_ENABLED=true and a provider)
+curl -X POST "localhost:8000/api/v1/repositories/$REPO/symbols/<symbol_id>/explanations/dependencies" \
+     -H 'content-type: application/json' -d '{"include_evidence_packet": true}'
+```
+
+Set `LLM_PROVIDER=fake` for a fully offline, deterministic provider that still produces grounded,
+schema-valid answers from the evidence packet.
+
+### Verify a scan without an LLM (PowerShell)
+
+From the project directory, copy the example environment file if you do not already have one.
+Keep `LLM_ENABLED=false` and `EMBEDDING_PROVIDER=hashing` for local-only analysis.
+
+```powershell
+uv sync
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+docker compose up -d postgres
+uv run alembic upgrade head
+uv run python .\scripts\scan_local_repo.py .\tests\fixtures\fixture-java-project
+uv run uvicorn apps.api.main:app --host 127.0.0.1 --port 8000
+```
+
+If using native PostgreSQL instead of Docker, skip the Compose command. As a PostgreSQL
+administrator, create a login role and database (skip these if they already exist):
+
+```sql
+CREATE ROLE codegraph LOGIN;
+\password codegraph
+CREATE DATABASE codegraph OWNER codegraph;
+```
+
+Run these in `psql -U postgres -d postgres`, then set `DATABASE_URL` in `.env` to
+`postgresql+psycopg://codegraph:<password>@localhost:5432/codegraph` (URL-encode special
+characters in the password). Redis is not needed for this smoke test.
+
+Copy the **Repository id** printed by the scanner. In a second PowerShell window:
+
+```powershell
+$repo = '<repository id>'
+$api = "http://127.0.0.1:8000/api/v1/repositories/$repo"
+$symbols = Invoke-RestMethod "$api/symbols?q=processOrder&kind=METHOD"
+$method = $symbols.items | Select-Object -First 1
+Invoke-RestMethod "$api/symbols/$($method.symbol_id)/dependencies"
+Invoke-RestMethod "$api/architecture"
+```
+
+The fixture scan should report `SUCCEEDED` (one deliberately broken file produces parse
+diagnostics). The dependency response for `processOrder` should show a resolved call to
+`PaymentService.processPayment`; the architecture response should report ten types. Repeat the
+scan command with an absolute path to your Java checkout to analyze it.
+
+Without an LLM, use typed endpoints for dependencies, paths, impact, cycles, findings, and
+Git history. `POST /search` accepts text and returns ranked symbols, not a narrative answer.
+`POST /questions` and `/explanations/*` require reasoning to be enabled. With a hosted provider,
+the default `METADATA_ONLY` policy redacts snippets; `SOURCE_ALLOWED` explicitly permits sending
+source chunks or snippets. Model explanations are interpretations, not verified facts.
+
+### Full stack in Docker
+
+```bash
+docker compose --profile app up --build     # api (migrations + uvicorn) + celery worker + infra
+```
+
+## Development
+
+```bash
+uv run pytest                      # unit, integration (SQLite), API, LLM (fake provider)
+uv run ruff check . && uv run ruff format --check .
+uv run python scripts/test_parser.py path/to/File.java      # inspect parser output
+uv run python scripts/evaluate_llm.py --repository-id <uuid> # LLM evaluation set (citation coverage, recall, latency)
+```
+
+Optional dependency groups: `uv sync --group worker` (Celery). Real-provider smoke tests are
+opt-in: set `LLM_PROVIDER=openai`, `LLM_MODEL`, `LLM_API_KEY` and run the evaluation script.
+The Java worker integration tests run when the worker jar exists; CI builds it with Maven first.
+
+## Repository layout
+
+```text
+apps/api/             FastAPI app, routes (thin), schemas, middleware
+apps/worker/          Celery app (optional executor; same scan code as the API background task)
+packages/core/        CCIM domain models, enums, exceptions, config, logging — no framework deps
+packages/parsers/     Tree-sitter Java parser (syntax facts only)
+packages/resolvers/   Cross-file resolution with explicit resolution status
+packages/ingestion/   File discovery, Git metadata, remote clone, scan pipeline, scan service
+packages/storage/     SQLAlchemy models and data-access stores
+packages/graph/       NetworkX revision graph, queries, metrics, graph service
+packages/chunking/    Structure-aware chunks        packages/embeddings/  Embedding providers
+packages/retrieval/   Hybrid retrieval (RRF) + code discovery
+packages/static_analysis/  Custom Java rules, findings, AI review packet
+packages/git_intelligence/ Commit indexing, hotspots, history explanation
+packages/llm/         Providers, tools, evidence schemas, prompts, orchestration, evaluation
+packages/graph_ml/    Experimental feature export + non-learned baseline
+migrations/alembic/   Schema migrations          scripts/   Developer CLIs
+tests/                unit/, integration/, api/, fixtures/fixture-java-project
+docs/                 architecture/, api/, decisions/
+```
