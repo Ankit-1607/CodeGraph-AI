@@ -149,6 +149,15 @@ uv run python scripts/evaluate_llm.py --repository-id <uuid> # LLM evaluation se
 Optional dependency groups: `uv sync --group worker` (Celery). Real-provider smoke tests are
 opt-in: set `LLM_PROVIDER=openai`, `LLM_MODEL`, `LLM_API_KEY` and run the evaluation script.
 The Java worker integration tests run when the worker jar exists; CI builds it with Maven first.
+To exercise a scan with more than 65,535 resolved references and verify rollback after a
+publication failure, set `CODEGRAPH_TEST_POSTGRES_URL` to a `postgresql+psycopg://` test
+database whose user can create schemas, then run:
+
+```powershell
+uv run pytest tests\integration\test_large_postgres_scan.py
+```
+
+The tests use temporary schemas and generated Java sources; no private repository is needed.
 
 ## Repository layout
 

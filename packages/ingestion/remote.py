@@ -74,5 +74,5 @@ def clone_repository(url: str, destination: Path, *, branch: str | None = None) 
     except OSError as exc:
         raise IngestionError("git is not available") from exc
     if completed.returncode != 0:
-        raise IngestionError(f"git clone failed: {completed.stderr.strip()[:500]}")
+        raise IngestionError(f"git clone failed (exit code {completed.returncode}); check repository access")
     return destination

@@ -10,7 +10,6 @@ from packages.graph.builder import RevisionGraph
 from packages.storage.repositories.core import (
     EdgeStore,
     FileStore,
-    ReferenceStore,
     SymbolStore,
     to_graph_edge,
     to_graph_node,
@@ -25,10 +24,8 @@ def load_revision_graph(session: Session, revision_id: UUID) -> RevisionGraph:
         to_graph_node(sv, paths.get(sv.file_id, ""), packages.get(sv.file_id))
         for sv in SymbolStore(session).list_versions(revision_id)
     ]
-    edge_rows = EdgeStore(session).list(revision_id)
-    refs = ReferenceStore(session).by_ids(e.reference_id for e in edge_rows if e.reference_id)
-    edges = []
-    for e in edge_rows:
-        ref = refs.get(e.reference_id) if e.reference_id else None
-        edges.append(to_graph_edge(e, ref, paths.get(ref.file_id) if ref else None))
+    edges = (
+        to_graph_edge(edge, paths.get(file_id) if file_id else None, start_line, end_line)
+        for edge, file_id, start_line, end_line in EdgeStore(session).with_locations(revision_id)
+    )
     return RevisionGraph(revision_id, nodes, edges)

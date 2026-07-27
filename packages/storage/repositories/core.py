@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterable, Sequence
+from itertools import batched
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import Row, and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from packages.core.enums import (
@@ -51,7 +52,9 @@ def to_graph_node(sv: SymbolVersionRow, file_path: str, package: str | None = No
     )
 
 
-def to_graph_edge(edge: EdgeRow, ref: SymbolReferenceRow | None, file_path: str | None) -> GraphEdge:
+def to_graph_edge(
+    edge: EdgeRow, file_path: str | None, start_line: int | None, end_line: int | None
+) -> GraphEdge:
     return GraphEdge(
         edge_id=edge.id,
         source_symbol_version_id=edge.source_symbol_version_id,
@@ -61,8 +64,8 @@ def to_graph_edge(edge: EdgeRow, ref: SymbolReferenceRow | None, file_path: str 
         confidence=edge.confidence,
         reference_id=edge.reference_id,
         file_path=file_path,
-        start_line=ref.start_line if ref else None,
-        end_line=ref.end_line if ref else None,
+        start_line=start_line,
+        end_line=end_line,
     )
 
 
@@ -423,11 +426,11 @@ class ReferenceStore:
         return dict(rows.all())
 
     def by_ids(self, ids: Iterable[uuid.UUID]) -> dict[uuid.UUID, SymbolReferenceRow]:
-        id_list = list(ids)
-        if not id_list:
-            return {}
-        rows = self.s.scalars(select(SymbolReferenceRow).where(SymbolReferenceRow.id.in_(id_list))).all()
-        return {r.id: r for r in rows}
+        refs: dict[uuid.UUID, SymbolReferenceRow] = {}
+        for batch in batched(dict.fromkeys(ids), 500):
+            rows = self.s.scalars(select(SymbolReferenceRow).where(SymbolReferenceRow.id.in_(batch)))
+            refs.update((row.id, row) for row in rows)
+        return refs
 
 
 class EdgeStore:
@@ -440,6 +443,23 @@ class EdgeStore:
 
     def list(self, revision_id: uuid.UUID) -> Sequence[EdgeRow]:
         return self.s.scalars(select(EdgeRow).where(EdgeRow.revision_id == revision_id)).all()
+
+    def with_locations(
+        self, revision_id: uuid.UUID
+    ) -> Iterable[Row[tuple[EdgeRow, uuid.UUID | None, int | None, int | None]]]:
+        stmt = (
+            select(EdgeRow, SymbolReferenceRow.file_id, SymbolReferenceRow.start_line, SymbolReferenceRow.end_line)
+            .outerjoin(
+                SymbolReferenceRow,
+                and_(
+                    SymbolReferenceRow.id == EdgeRow.reference_id,
+                    SymbolReferenceRow.revision_id == EdgeRow.revision_id,
+                ),
+            )
+            .where(EdgeRow.revision_id == revision_id)
+            .execution_options(yield_per=2000)
+        )
+        return self.s.execute(stmt)
 
     def count_by_type(self, revision_id: uuid.UUID) -> dict[str, int]:
         rows = self.s.execute(

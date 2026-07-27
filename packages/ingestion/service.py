@@ -11,7 +11,9 @@ from pathlib import Path
 from sqlalchemy.orm import Session, sessionmaker
 
 from packages.core.config import Settings
+from packages.core.enums import AnalysisStage
 from packages.core.exceptions import IngestionError
+from packages.ingestion.errors import scan_error
 from packages.ingestion.pipeline import ScanSummary, scan_local_repository
 from packages.ingestion.remote import clone_repository, validate_branch, validate_remote_url
 from packages.ingestion.scanner import resolve_repository_root
@@ -77,11 +79,12 @@ def execute_scan(
             root, repository_id=repo_id, run_id=run_id, session_factory=session_factory, settings=settings
         )
     except Exception as exc:  # noqa: BLE001 - recorded on the run, never raised into the task runner
-        logger.exception("scan.execution_failed", extra={"analysis_run_id": str(run_id)})
+        code, error = scan_error(AnalysisStage.DISCOVERY, exc)
+        logger.error("scan.execution_failed", extra={"analysis_run_id": str(run_id), "error": error})
         with session_factory() as s:
             run = AnalysisRunStore(s).get(run_id)
             if run is not None:
-                AnalysisRunStore(s).fail(run, type(exc).__name__, str(exc))
+                AnalysisRunStore(s).fail(run, code, error)
             s.commit()
         return None
 

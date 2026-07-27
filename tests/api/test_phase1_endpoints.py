@@ -166,4 +166,4 @@ def test_scan_keeps_failed_preparation_on_the_queued_run(client: TestClient, mon
     assert queued.status_code == 202
     run = client.get(f"/api/v1/analysis-runs/{queued.json()['analysis_run_id']}").json()
     assert run["status"] == "FAILED" and run["started_at"] is not None
-    assert run["revision_id"] is None and run["error_message"] == "remote fetch failed"
+    assert run["revision_id"] is None and run["error_message"] == "DISCOVERY: remote fetch failed"

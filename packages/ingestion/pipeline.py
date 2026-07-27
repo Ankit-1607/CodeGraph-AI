@@ -6,6 +6,7 @@ import hashlib
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from packages.core.enums import (
 )
 from packages.core.exceptions import IngestionError
 from packages.core.models.ccim import ParsedFile, ParseDiagnostic
+from packages.ingestion.errors import scan_error
 from packages.ingestion.git import inspect_git
 from packages.ingestion.scanner import (
     DiscoveredFile,
@@ -140,26 +142,36 @@ def scan_local_repository(
         repo_id, repo_name, run_id, rev_id = repo.id, repo.name, run.id, revision.id
 
     started = time.perf_counter()
+    stage = AnalysisStage.DISCOVERY
     try:
         with factory() as s:
-            run = AnalysisRunStore(s).get(run_id)
+            runs = AnalysisRunStore(s)
+            run = runs.get(run_id)
             assert run is not None
-            stats = _execute(s, run, repo_id, rev_id, root, settings)
-            stats["duration_seconds"] = round(time.perf_counter() - started, 3)
+
+            def set_stage(next_stage: AnalysisStage) -> None:
+                nonlocal stage
+                stage = next_stage
+                runs.set_stage(run, stage)
+
+            stats = _execute(s, set_stage, repo_id, rev_id, root, settings)
             RevisionStore(s).publish(RevisionStore(s).get(rev_id))
+            stats["duration_seconds"] = round(time.perf_counter() - started, 3)
             AnalysisRunStore(s).succeed(run, stats)
             s.commit()
         return ScanSummary(repo_id, repo_name, run_id, rev_id, git.commit_sha, AnalysisRunStatus.SUCCEEDED, stats)
     except Exception as exc:  # noqa: BLE001 - failure must be recorded, then surfaced
-        logger.exception("scan.failed", extra={"repository_id": str(repo_id), "revision_id": str(rev_id)})
+        code, error = scan_error(stage, exc)
+        logger.error("scan.failed", extra={"analysis_run_id": str(run_id), "stage": stage, "error": error})
         with factory() as s:
             RevisionStore(s).mark_failed(RevisionStore(s).get(rev_id))
             run = AnalysisRunStore(s).get(run_id)
             if run is not None:
-                AnalysisRunStore(s).fail(run, type(exc).__name__, str(exc))
+                AnalysisRunStore(s).set_stage(run, stage)
+                AnalysisRunStore(s).fail(run, code, error)
             s.commit()
         return ScanSummary(
-            repo_id, repo_name, run_id, rev_id, git.commit_sha, AnalysisRunStatus.FAILED, {}, error=str(exc)
+            repo_id, repo_name, run_id, rev_id, git.commit_sha, AnalysisRunStatus.FAILED, {}, error=error
         )
 
 
@@ -167,9 +179,13 @@ def scan_local_repository(
 
 
 def _execute(
-    session: Session, run, repo_id: uuid.UUID, rev_id: uuid.UUID, root: Path, settings: Settings
+    session: Session,
+    set_stage: Callable[[AnalysisStage], None],
+    repo_id: uuid.UUID,
+    rev_id: uuid.UUID,
+    root: Path,
+    settings: Settings,
 ) -> dict[str, object]:
-    runs = AnalysisRunStore(session)
     timings: dict[str, float] = {}
     stage_started = time.perf_counter()
 
@@ -190,7 +206,7 @@ def _execute(
     stats["incremental"] = _diff_against_previous(session, repo_id, rev_id, discovery.files)
     mark("discovery")
 
-    runs.set_stage(run, AnalysisStage.PARSING)
+    set_stage(AnalysisStage.PARSING)
     parsed: list[tuple[DiscoveredFile, ParsedFile, str]] = []
     for f in discovery.files:
         source = read_source(f)
@@ -213,7 +229,7 @@ def _execute(
     stats["imports"] = sum(len(p.imports) for _, p, _ in parsed)
     mark("parsing")
 
-    runs.set_stage(run, AnalysisStage.RESOLVING)
+    set_stage(AnalysisStage.RESOLVING)
     resolver = JavaSemanticResolver(
         mode=settings.java_resolver_mode,
         jar_path=settings.java_resolver_jar,
@@ -231,17 +247,17 @@ def _execute(
     stats["resolver_warnings"] = resolution.warnings
     mark("resolving")
 
-    runs.set_stage(run, AnalysisStage.GRAPH)
+    set_stage(AnalysisStage.GRAPH)
     edge_stats = _persist_references_and_edges(session, rev_id, parsed, file_rows, key_to_version, resolution)
     stats.update(edge_stats)
     mark("graph")
 
     for stage, step in _POST_GRAPH_STEPS:
-        runs.set_stage(run, stage)
+        set_stage(stage)
         stats.update(step(session, repo_id, rev_id, root, settings))
         mark(stage.value.lower())
 
-    runs.set_stage(run, AnalysisStage.PUBLISHING)
+    set_stage(AnalysisStage.PUBLISHING)
     stats["stage_seconds"] = timings
     return stats
 
@@ -324,7 +340,7 @@ def _parse(f: DiscoveredFile, source: str) -> ParsedFile:
     try:
         return parser.parse(source, f.path)
     except Exception as exc:  # noqa: BLE001 - one bad file must not fail the scan
-        logger.warning("parse.failed", extra={"path": f.path, "error": str(exc)})
+        logger.warning("parse.failed", extra={"path": f.path, "error_type": type(exc).__name__})
         return ParsedFile(
             path=f.path,
             language=f.language,

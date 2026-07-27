@@ -10,8 +10,9 @@ import argparse
 import sys
 
 from packages.core.config import get_settings
-from packages.core.enums import AnalysisRunStatus
+from packages.core.enums import AnalysisRunStatus, AnalysisStage
 from packages.core.logging import configure_logging
+from packages.ingestion.errors import scan_error
 from packages.ingestion.pipeline import scan_local_repository
 from packages.storage.database import make_engine, make_session_factory
 from packages.storage.models import Base
@@ -29,14 +30,22 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    settings = get_settings()
-    configure_logging(settings.log_level)
-    engine = make_engine(args.database_url or settings.database_url)
-    if args.create_schema:
-        Base.metadata.create_all(engine)
-    summary = scan_local_repository(
-        args.path, name=args.name, session_factory=make_session_factory(engine), settings=settings
-    )
+    try:
+        settings = get_settings()
+        configure_logging(settings.log_level)
+        engine = make_engine(args.database_url or settings.database_url)
+        try:
+            if args.create_schema:
+                Base.metadata.create_all(engine)
+            summary = scan_local_repository(
+                args.path, name=args.name, session_factory=make_session_factory(engine), settings=settings
+            )
+        finally:
+            engine.dispose()
+    except Exception as exc:
+        _, error = scan_error(AnalysisStage.DISCOVERY, exc)
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
     print(summary.format())
     return 0 if summary.status is AnalysisRunStatus.SUCCEEDED else 1
 
