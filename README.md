@@ -159,6 +159,38 @@ uv run pytest tests\integration\test_large_postgres_scan.py
 
 The tests use temporary schemas and generated Java sources; no private repository is needed.
 
+### Benchmarking Java ingestion
+
+Set `CODEGRAPH_BENCH_POSTGRES_URL` to a `postgresql+psycopg://` test database whose user can
+create schemas. Run the benchmark separately from the normal suite:
+
+```powershell
+uv run python -m scripts.benchmark_scan --files 1200
+```
+
+It generates Java files with cross-file calls and one deliberately unresolved call per file.
+The benchmark uses a temporary database schema and measures a first scan, an unchanged rescan,
+and a one-file edit that retargets a known call. It verifies active revisions and call sites
+before removing the schema. Its JSON lines include total wall time (including setup), stage
+times, workload counts, and the scan process's peak resident memory, excluding PostgreSQL and
+child processes. Each scan runs in a fresh Python process. Static analysis, local hashing
+embeddings, and Git history are enabled; Java resolution is explicitly lexical.
+
+To scan a local checkout without sending source to a remote embedding provider, use a
+dedicated local PostgreSQL database upgraded with `uv run alembic upgrade head`, then run:
+
+```powershell
+$env:JAVA_RESOLVER_MODE = "lexical"
+$env:EMBEDDING_PROVIDER = "hashing"
+$env:MAX_REPOSITORY_FILES = "150000"  # adjust to cover the checkout
+uv run python -m scripts.scan_local_repo 'C:\path\to\checkout'
+```
+
+The CLI prints stage, elapsed time, and counts to stderr. Check the discovery skip reasons and
+semantic resolver coverage before interpreting a successful scan as full coverage.
+Programmatic callers can subscribe to structured events with `scan_local_repository(...,
+on_progress=callback)`; the publishing completion event is sent after the transaction commits.
+
 ## Repository layout
 
 ```text

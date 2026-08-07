@@ -6,6 +6,7 @@ import hashlib
 import logging
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,6 +27,7 @@ from packages.core.exceptions import IngestionError
 from packages.core.models.ccim import ParsedFile, ParseDiagnostic
 from packages.ingestion.errors import scan_error
 from packages.ingestion.git import inspect_git
+from packages.ingestion.progress import ScanMonitor, ScanProgress
 from packages.ingestion.scanner import (
     DiscoveredFile,
     discover_files,
@@ -33,7 +35,7 @@ from packages.ingestion.scanner import (
     resolve_repository_root,
 )
 from packages.parsers.registry import get_parser_for_language
-from packages.resolvers.base import SymbolKey
+from packages.resolvers.base import ResolutionOutput, SymbolKey
 from packages.resolvers.java.hybrid_resolver import JavaSemanticResolver
 from packages.storage.database import get_session_factory
 from packages.storage.models.core import EdgeRow, FileRow, SymbolReferenceRow, SymbolVersionRow
@@ -108,6 +110,7 @@ def scan_local_repository(
     run_id: uuid.UUID | None = None,
     session_factory: sessionmaker[Session] | None = None,
     settings: Settings | None = None,
+    on_progress: Callable[[ScanProgress], None] | None = None,
 ) -> ScanSummary:
     settings = settings or get_settings()
     factory = session_factory or get_session_factory()
@@ -141,8 +144,7 @@ def scan_local_repository(
         s.commit()
         repo_id, repo_name, run_id, rev_id = repo.id, repo.name, run.id, revision.id
 
-    started = time.perf_counter()
-    stage = AnalysisStage.DISCOVERY
+    monitor = ScanMonitor(on_progress)
     try:
         with factory() as s:
             runs = AnalysisRunStore(s)
@@ -150,17 +152,20 @@ def scan_local_repository(
             assert run is not None
 
             def set_stage(next_stage: AnalysisStage) -> None:
-                nonlocal stage
-                stage = next_stage
-                runs.set_stage(run, stage)
+                monitor.begin(next_stage)
+                if next_stage != AnalysisStage.DISCOVERY:
+                    runs.set_stage(run, next_stage)
 
-            stats = _execute(s, set_stage, repo_id, rev_id, root, settings)
+            stats = _execute(s, set_stage, repo_id, rev_id, root, settings, monitor)
             RevisionStore(s).publish(RevisionStore(s).get(rev_id))
-            stats["duration_seconds"] = round(time.perf_counter() - started, 3)
+            stats["duration_seconds"] = round(time.perf_counter() - monitor.started, 3)
+            stats["stage_seconds"] = {
+                **monitor.timings, "publishing": round(time.perf_counter() - monitor.stage_started, 3),
+            }
             AnalysisRunStore(s).succeed(run, stats)
             s.commit()
-        return ScanSummary(repo_id, repo_name, run_id, rev_id, git.commit_sha, AnalysisRunStatus.SUCCEEDED, stats)
     except Exception as exc:  # noqa: BLE001 - failure must be recorded, then surfaced
+        stage = monitor.stage
         code, error = scan_error(stage, exc)
         logger.error("scan.failed", extra={"analysis_run_id": str(run_id), "stage": stage, "error": error})
         with factory() as s:
@@ -170,9 +175,12 @@ def scan_local_repository(
                 AnalysisRunStore(s).set_stage(run, stage)
                 AnalysisRunStore(s).fail(run, code, error)
             s.commit()
+        monitor.emit("failed", detail=error)
         return ScanSummary(
             repo_id, repo_name, run_id, rev_id, git.commit_sha, AnalysisRunStatus.FAILED, {}, error=error
         )
+    monitor.emit("completed")
+    return ScanSummary(repo_id, repo_name, run_id, rev_id, git.commit_sha, AnalysisRunStatus.SUCCEEDED, stats)
 
 
 # -- stages --------------------------------------------------------------------------------
@@ -185,32 +193,33 @@ def _execute(
     rev_id: uuid.UUID,
     root: Path,
     settings: Settings,
+    monitor: ScanMonitor,
 ) -> dict[str, object]:
-    timings: dict[str, float] = {}
-    stage_started = time.perf_counter()
-
-    def mark(stage: str) -> None:
-        nonlocal stage_started
-        now = time.perf_counter()
-        timings[stage] = round(now - stage_started, 3)
-        stage_started = now
-
+    set_stage(AnalysisStage.DISCOVERY)
     discovery = discover_files(
         root, max_file_size_bytes=settings.max_file_size_bytes, max_files=settings.max_repository_files
     )
+    file_count = len(discovery.files)
+    skipped = dict(Counter(item.reason for item in discovery.skipped))
     stats: dict[str, object] = {
-        "files_discovered": len(discovery.files),
+        "files_discovered": file_count,
         "files_skipped": len(discovery.skipped),
         "files_seen": discovery.total_seen,
+        "files_skipped_by_reason": skipped,
+        "source_bytes": sum(f.size_bytes for f in discovery.files),
     }
     stats["incremental"] = _diff_against_previous(session, repo_id, rev_id, discovery.files)
-    mark("discovery")
+    monitor.emit(
+        "completed", file_count, discovery.total_seen, "files accepted", f"Skipped: {skipped}" if skipped else None
+    )
 
     set_stage(AnalysisStage.PARSING)
     parsed: list[tuple[DiscoveredFile, ParsedFile, str]] = []
-    for f in discovery.files:
+    monitor.emit("running", 0, file_count, "files parsed")
+    for count, f in enumerate(discovery.files, 1):
         source = read_source(f)
         parsed.append((f, _parse(f, source), source))
+        monitor.emit("running", count, file_count, "files parsed")
     stats["files_parsed"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.SUCCESS)
     stats["files_partial"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.PARTIAL)
     stats["files_failed"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.FAILED)
@@ -227,7 +236,11 @@ def _execute(
     ):
         stats[label] = sum(1 for _, p, _ in parsed if p is not None for s in p.symbols if s.kind is kind)
     stats["imports"] = sum(len(p.imports) for _, p, _ in parsed)
-    mark("parsing")
+    stats["symbols"] = len(key_to_version)
+    monitor.emit(
+        "completed", file_count, file_count, "files processed",
+        f"Clean: {stats['files_parsed']}; partial: {stats['files_partial']}; failed: {stats['files_failed']}",
+    )
 
     set_stage(AnalysisStage.RESOLVING)
     resolver = JavaSemanticResolver(
@@ -245,20 +258,47 @@ def _execute(
     stats["resolver_name"] = resolution.resolver_name
     stats["resolver_version"] = resolution.resolver_version
     stats["resolver_warnings"] = resolution.warnings
-    mark("resolving")
+    calls = sum(ref.reference_kind.value == "CALL" for _, p, _ in parsed for ref in p.references)
+    stats["resolver_coverage"] = {
+        "mode": settings.java_resolver_mode,
+        "call_sites": calls,
+        "semantic_calls_reported": resolution.semantic_calls_reported,
+        "semantic_calls_applied": resolution.semantic_calls_applied,
+    }
+    coverage = (
+        f"Mode: {settings.java_resolver_mode}; "
+        f"semantic results for {resolution.semantic_calls_reported}/{calls} calls; "
+        f"semantic results applied to {resolution.semantic_calls_applied}/{calls} calls "
+        "(other calls retain lexical analysis)."
+    )
+    monitor.emit("completed", len(resolution.references), unit="references analyzed",
+                 detail=" ".join([coverage, *resolution.warnings]))
 
     set_stage(AnalysisStage.GRAPH)
-    edge_stats = _persist_references_and_edges(session, rev_id, parsed, file_rows, key_to_version, resolution)
+    edge_stats = _persist_references_and_edges(session, rev_id, parsed, file_rows, key_to_version, resolution, monitor)
     stats.update(edge_stats)
-    mark("graph")
+    monitor.emit("completed", file_count, file_count, "files persisted",
+                 f"{edge_stats['references']} references; {edge_stats['edges']} edges")
 
     for stage, step in _POST_GRAPH_STEPS:
         set_stage(stage)
-        stats.update(step(session, repo_id, rev_id, root, settings))
-        mark(stage.value.lower())
+        step_stats = step(session, repo_id, rev_id, root, settings)
+        stats.update(step_stats)
+        if stage == AnalysisStage.INDEXING and not settings.embeddings_enabled:
+            monitor.emit("skipped", detail="Embeddings disabled; no chunks or embeddings indexed.")
+        elif stage == AnalysisStage.INDEXING:
+            monitor.emit("completed", detail=f"{step_stats['chunks']} chunks indexed.")
+        elif stage == AnalysisStage.GIT_HISTORY and not settings.git_history_enabled:
+            monitor.emit("skipped", detail="Git history disabled; no commits indexed.")
+        elif stage == AnalysisStage.GIT_HISTORY and step_stats.get("git_available") is False:
+            monitor.emit("skipped", detail="No readable Git history; no commits indexed.")
+        elif stage == AnalysisStage.GIT_HISTORY:
+            monitor.emit("completed", detail=f"{step_stats['git_commits_indexed']} new commits indexed.")
+        else:
+            monitor.emit("completed", file_count, file_count, "files analyzed",
+                         f"{step_stats['findings']} static analysis findings.")
 
     set_stage(AnalysisStage.PUBLISHING)
-    stats["stage_seconds"] = timings
     return stats
 
 
@@ -307,10 +347,7 @@ def _index_revision(
 def _static_analysis(
     session: Session, repo_id: uuid.UUID, rev_id: uuid.UUID, root: Path, settings: Settings
 ) -> dict[str, object]:
-    try:
-        from packages.static_analysis import analyze_revision
-    except ImportError:
-        return {}
+    from packages.static_analysis import analyze_revision
     return analyze_revision(session, repo_id, rev_id)
 
 
@@ -319,10 +356,7 @@ def _git_history(
 ) -> dict[str, object]:
     if not settings.git_history_enabled:
         return {}
-    try:
-        from packages.git_intelligence import index_history
-    except ImportError:
-        return {}
+    from packages.git_intelligence import index_history
     return index_history(session, repo_id, root, max_commits=settings.git_max_commits)
 
 
@@ -447,7 +481,8 @@ def _persist_references_and_edges(
     parsed: list[tuple[DiscoveredFile, ParsedFile, str]],
     file_rows: dict[str, FileRow],
     versions: dict[SymbolKey, SymbolVersionRow],
-    resolution,
+    resolution: ResolutionOutput,
+    monitor: ScanMonitor,
 ) -> dict[str, object]:
     resolved_by_key = {(r.file_path, r.reference_index): r for r in resolution.references}
     ref_rows: list[SymbolReferenceRow] = []
@@ -492,7 +527,8 @@ def _persist_references_and_edges(
         if sv.parent_symbol_version_id is not None:
             add_edge(sv.parent_symbol_version_id, sv.id, EdgeType.CONTAINS, ResolutionStatus.RESOLVED, 1.0, None, None)
 
-    for f, p, _ in parsed:
+    monitor.emit("running", 0, len(parsed), "files prepared for persistence")
+    for count, (f, p, _) in enumerate(parsed, 1):
         file_row = file_rows[f.path]
         top_level = [versions[(f.path, s.local_id)] for s in p.symbols if s.parent_local_id is None]
         for i, ref in enumerate(p.references):
@@ -541,6 +577,7 @@ def _persist_references_and_edges(
                         add_edge(sv.id, target_sv.id, EdgeType.IMPORTS, status, res.confidence, row.id, None)
                 elif source_sv is not None:
                     add_edge(source_sv.id, target_sv.id, res.edge_type, status, res.confidence, row.id, None)
+        monitor.emit("running", count, len(parsed), "files prepared for persistence")
 
     for d in resolution.derived_edges:
         src, dst = versions.get(d.source), versions.get(d.target)

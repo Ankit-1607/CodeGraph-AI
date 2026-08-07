@@ -70,6 +70,7 @@ class JavaSemanticResolver:
 
         by_reference = {(r.file_path, r.reference_index): r for r in lexical.references}
         parsed_index = _ParsedIndex(files)
+        applied = 0
         for worker_result in worker_results:
             if worker_result.status is not ResolutionStatus.RESOLVED:
                 continue
@@ -94,6 +95,7 @@ class JavaSemanticResolver:
                     evidence={**worker_result.evidence, "strategy": "javaparser-symbol-solver"},
                 )
             by_reference[(resolved.file_path, resolved.reference_index)] = resolved
+            applied += 1
 
         return ResolutionOutput(
             resolver_name=self.name,
@@ -101,6 +103,8 @@ class JavaSemanticResolver:
             references=[by_reference[(r.file_path, r.reference_index)] for r in lexical.references],
             derived_edges=lexical.derived_edges,
             warnings=lexical.warnings,
+            semantic_calls_reported=len(worker_results),
+            semantic_calls_applied=applied,
         )
 
 

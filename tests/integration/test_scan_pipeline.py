@@ -2,14 +2,16 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session, sessionmaker
 
-from packages.core.enums import EdgeType, ParseStatus, ResolutionStatus, RevisionState
+from packages.core.enums import AnalysisStage, EdgeType, ParseStatus, ResolutionStatus, RevisionState
 from packages.graph.loader import load_revision_graph
 from packages.graph.queries import get_callees, get_callers
 from packages.ingestion.pipeline import ScanSummary, scan_local_repository
+from packages.ingestion.progress import ScanProgress
 from packages.storage.repositories.core import (
     AnalysisRunStore,
     FileStore,
     ReferenceStore,
+    RepositoryStore,
     RevisionStore,
     SymbolStore,
 )
@@ -118,6 +120,45 @@ def test_rescan_supersedes_previous_revision(session_factory: sessionmaker[Sessi
         a = SymbolStore(s).find_by_qualified_name(first.revision_id, "com.example.model.Order")[0]
         b = SymbolStore(s).find_by_qualified_name(second.revision_id, "com.example.model.Order")[0]
         assert a.symbol_id == b.symbol_id and a.id != b.id
+
+
+def test_scan_progress_reports_fallback_and_skips(session_factory, test_settings, tmp_path) -> None:
+    (tmp_path / "A.java").write_text("class A { void start() { missing(); } }", encoding="utf-8")
+    (tmp_path / "B.java").write_text("class B {}", encoding="utf-8")
+    settings = test_settings.model_copy(update={
+        "java_resolver_mode": "auto",
+        "java_resolver_jar": tmp_path / "missing.jar",
+        "embeddings_enabled": False,
+        "git_history_enabled": False,
+        "max_repository_files": 1,
+    })
+    events: list[ScanProgress] = []
+
+    def capture(event: ScanProgress) -> None:
+        if event.stage == AnalysisStage.PUBLISHING and event.state == "completed":
+            with session_factory() as session:
+                assert RevisionStore(session).list(repo_id)[0].state == RevisionState.ACTIVE
+        events.append(event)
+
+    with session_factory.begin() as session:
+        repo_id = RepositoryStore(session).create("progress-test").id
+    summary = scan_local_repository(
+        tmp_path, repository_id=repo_id, session_factory=session_factory, settings=settings, on_progress=capture
+    )
+    assert summary.status == "SUCCEEDED", summary.error
+    assert events[-1].stage == AnalysisStage.PUBLISHING and events[-1].state == "completed"
+    assert [e.elapsed_seconds for e in events] == sorted(e.elapsed_seconds for e in events)
+    completed = {e.stage: e for e in events if e.state == "completed"}
+    discovery = completed[AnalysisStage.DISCOVERY]
+    assert (discovery.processed, discovery.total) == (1, 2)
+    assert summary.stats["files_skipped_by_reason"] == {"max_files_exceeded": 1}
+    assert summary.stats["unresolved_calls"] == 1
+    assert summary.stats["resolver_coverage"] == {
+        "mode": "auto", "call_sites": 1, "semantic_calls_reported": 0, "semantic_calls_applied": 0,
+    }
+    detail = completed[AnalysisStage.RESOLVING].detail
+    assert detail and "lexical fallback" in detail and "0/1 calls" in detail
+    assert {e.stage for e in events if e.state == "skipped"} == {AnalysisStage.INDEXING, AnalysisStage.GIT_HISTORY}
 
 
 def test_failed_scan_leaves_previous_revision_active(session_factory, test_settings, tmp_path) -> None:

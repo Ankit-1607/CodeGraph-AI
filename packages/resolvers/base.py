@@ -39,6 +39,8 @@ class ResolutionOutput:
     references: list[ResolvedReference]
     derived_edges: list[DerivedEdge]
     warnings: list[str] = field(default_factory=list)
+    semantic_calls_reported: int = 0
+    semantic_calls_applied: int = 0
 
     def status_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}
