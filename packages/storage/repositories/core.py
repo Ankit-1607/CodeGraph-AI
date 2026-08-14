@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from itertools import batched
 
-from sqlalchemy import Row, and_, func, or_, select, update
+import psycopg
+from psycopg import sql
+from psycopg.types.json import Jsonb
+from sqlalchemy import Row, case, func, insert, or_, select, update
 from sqlalchemy.orm import Session
 
 from packages.core.enums import (
@@ -400,9 +403,8 @@ class ReferenceStore:
     def __init__(self, session: Session) -> None:
         self.s = session
 
-    def add_all(self, rows: Iterable[SymbolReferenceRow]) -> None:
-        self.s.add_all(list(rows))
-        self.s.flush()
+    def insert_many(self, rows: Sequence[Mapping[str, object]]) -> None:
+        _insert_graph_batch(self.s, SymbolReferenceRow, rows)
 
     def list(self, revision_id: uuid.UUID) -> Sequence[SymbolReferenceRow]:
         return self.s.scalars(select(SymbolReferenceRow).where(SymbolReferenceRow.revision_id == revision_id)).all()
@@ -437,9 +439,8 @@ class EdgeStore:
     def __init__(self, session: Session) -> None:
         self.s = session
 
-    def add_all(self, rows: Iterable[EdgeRow]) -> None:
-        self.s.add_all(list(rows))
-        self.s.flush()
+    def insert_many(self, rows: Sequence[Mapping[str, object]]) -> None:
+        _insert_graph_batch(self.s, EdgeRow, rows)
 
     def list(self, revision_id: uuid.UUID) -> Sequence[EdgeRow]:
         return self.s.scalars(select(EdgeRow).where(EdgeRow.revision_id == revision_id)).all()
@@ -447,15 +448,16 @@ class EdgeStore:
     def with_locations(
         self, revision_id: uuid.UUID
     ) -> Iterable[Row[tuple[EdgeRow, uuid.UUID | None, int | None, int | None]]]:
+        # Join on the primary key even before PostgreSQL has statistics for a new revision.
+        same_revision = SymbolReferenceRow.revision_id == EdgeRow.revision_id
         stmt = (
-            select(EdgeRow, SymbolReferenceRow.file_id, SymbolReferenceRow.start_line, SymbolReferenceRow.end_line)
-            .outerjoin(
-                SymbolReferenceRow,
-                and_(
-                    SymbolReferenceRow.id == EdgeRow.reference_id,
-                    SymbolReferenceRow.revision_id == EdgeRow.revision_id,
-                ),
+            select(
+                EdgeRow,
+                case((same_revision, SymbolReferenceRow.file_id)),
+                case((same_revision, SymbolReferenceRow.start_line)),
+                case((same_revision, SymbolReferenceRow.end_line)),
             )
+            .outerjoin(SymbolReferenceRow, SymbolReferenceRow.id == EdgeRow.reference_id)
             .where(EdgeRow.revision_id == revision_id)
             .execution_options(yield_per=2000)
         )
@@ -468,6 +470,31 @@ class EdgeStore:
             .group_by(EdgeRow.edge_type)
         )
         return dict(rows.all())
+
+
+def _insert_graph_batch(
+    session: Session, model: type[SymbolReferenceRow] | type[EdgeRow], rows: Sequence[Mapping[str, object]]
+) -> None:
+    if not rows:
+        return
+    connection = session.connection()
+    driver = connection.connection.driver_connection
+    if not isinstance(driver, psycopg.Connection):
+        session.execute(insert(model), rows, execution_options={"render_nulls": True}).close()
+        return
+
+    table = model.__table__
+    schema = connection.schema_for_object(table)
+    target = sql.Identifier(schema, table.name) if schema is not None else sql.Identifier(table.name)
+    json_key = "metadata_" if model is EdgeRow else "evidence"
+    keys = tuple(key for key in rows[0] if key not in {"id", json_key})
+    columns = ("id", "created_at", *keys, "metadata" if model is EdgeRow else "evidence")
+    statement = sql.SQL("COPY {} ({}) FROM STDIN").format(target, sql.SQL(", ").join(map(sql.Identifier, columns)))
+    # Use the session's connection so COPY and revision publication roll back together.
+    with driver.cursor() as cursor, cursor.copy(statement) as copy:
+        for row in rows:
+            row_id = row["id"] if "id" in row else uuid.uuid4()
+            copy.write_row((row_id, utcnow(), *(row[key] for key in keys), Jsonb(row[json_key])))
 
 
 def _escape_like(value: str) -> str:

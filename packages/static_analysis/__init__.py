@@ -16,6 +16,7 @@ from tree_sitter import Language as TSLanguage
 from tree_sitter import Node, Parser
 
 from packages.core.enums import SymbolKind
+from packages.graph.builder import RevisionGraph
 from packages.graph.loader import load_revision_graph
 from packages.graph.metrics import dependency_cycles
 from packages.storage.models.analysis import FindingRow
@@ -243,13 +244,17 @@ def analyze_files(files: list[FileRow]) -> list[Finding]:
     return findings
 
 
-def analyze_revision(session: Session, repository_id: uuid.UUID, revision_id: uuid.UUID) -> dict[str, object]:
+def analyze_revision(
+    session: Session, repository_id: uuid.UUID, revision_id: uuid.UUID, *, graph: RevisionGraph | None = None
+) -> dict[str, object]:
     versions = list(session.scalars(select(SymbolVersionRow).where(SymbolVersionRow.revision_id == revision_id)).all())
     files = list(session.scalars(select(FileRow).where(FileRow.revision_id == revision_id)).all())
     file_paths = {f.id: f.path for f in files}
-    graph = load_revision_graph(session, revision_id).type_level_graph()
-    fan_out = {node: graph.out_degree(node) for node in graph}
-    cycle_members = {node for cycle in dependency_cycles(graph) for node in cycle}
+    if graph is None:
+        graph = load_revision_graph(session, revision_id)
+    types = graph.type_level_graph()
+    fan_out = {node: types.out_degree(node) for node in types}
+    cycle_members = {node for cycle in dependency_cycles(types) for node in cycle}
     findings = analyze_symbols(versions, file_paths, fan_out, cycle_members) + analyze_files(files)
     rows = [
         FindingRow(

@@ -176,6 +176,38 @@ times, workload counts, and the scan process's peak resident memory, excluding P
 child processes. Each scan runs in a fresh Python process. Static analysis, local hashing
 embeddings, and Git history are enabled; Java resolution is explicitly lexical.
 
+The 1,200-file workload used 3,523,920 source bytes (3,523,917 after the edit), 13,200
+symbols, 80,400 references, and 91,200 edges. Each completed scan had 76,800 resolved calls
+and 1,200 unresolved calls; the benchmark verified the edited call target and exact locations.
+Measurements were taken on Windows 11, a Core i7-1365U with 32 GB RAM, Python 3.14.5,
+psycopg 3.3.6, and local PostgreSQL 18.6. The baseline is commit `7158508`.
+
+| Phase | Baseline wall | Tuned wall | Baseline graph stage | Tuned graph stage | Baseline peak RSS | Tuned peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| First | 127.9 s | 83.0 s | 40.4 s | 28.7 s | 926 MiB | 587 MiB |
+| Unchanged | Cancelled after >12 min | 61.0 s | — | 24.9 s | — | 588 MiB |
+| Edited | Not reached | 71.6 s | — | 24.6 s | — | 596 MiB |
+
+| Stage (seconds) | Baseline first | Tuned first | Tuned unchanged | Tuned edited |
+| --- | ---: | ---: | ---: | ---: |
+| Discovery | 33.524 | 14.481 | 0.704 | 1.589 |
+| Parsing and symbol persistence | 11.378 | 12.919 | 8.445 | 9.871 |
+| Resolution | 0.949 | 0.642 | 0.680 | 1.535 |
+| Graph persistence | 40.399 | 28.710 | 24.872 | 24.578 |
+| Static analysis | 6.888 | 8.218 | 12.815 | 15.576 |
+| Indexing | 33.036 | 16.297 | 12.119 | 16.853 |
+| Git history | 0.374 | 0.471 | 0.264 | 0.386 |
+| Publishing | 0.091 | 0.014 | 0.010 | 0.011 |
+
+First-scan graph time fell 29% and peak RSS fell 37%, exceeding the 25% targets. All
+three tuned scans took 215.6 seconds total, more than 74% below even the elapsed time
+of the two baseline attempts. There is no completed baseline aggregate: the unchanged
+scan was cancelled in static analysis after a PostgreSQL cursor plan repeatedly scanned
+references by revision instead of looking them up by reference primary key. Discovery
+wall time varied on this host; no discovery optimization was made. The tuned path uses
+bounded, transactional PostgreSQL `COPY` for graph writes and reuses the loaded graph
+for static analysis and chunking. All three scans still perform full analysis.
+
 To scan a local checkout without sending source to a remote embedding provider, use a
 dedicated local PostgreSQL database upgraded with `uv run alembic upgrade head`, then run:
 

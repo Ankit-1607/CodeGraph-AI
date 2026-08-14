@@ -25,6 +25,8 @@ from packages.core.enums import (
 )
 from packages.core.exceptions import IngestionError
 from packages.core.models.ccim import ParsedFile, ParseDiagnostic
+from packages.graph.builder import RevisionGraph
+from packages.graph.loader import load_revision_graph
 from packages.ingestion.errors import scan_error
 from packages.ingestion.git import inspect_git
 from packages.ingestion.progress import ScanMonitor, ScanProgress
@@ -38,7 +40,7 @@ from packages.parsers.registry import get_parser_for_language
 from packages.resolvers.base import ResolutionOutput, SymbolKey
 from packages.resolvers.java.hybrid_resolver import JavaSemanticResolver
 from packages.storage.database import get_session_factory
-from packages.storage.models.core import EdgeRow, FileRow, SymbolReferenceRow, SymbolVersionRow
+from packages.storage.models.core import FileRow, SymbolVersionRow
 from packages.storage.repositories.core import (
     AnalysisRunStore,
     EdgeStore,
@@ -50,6 +52,13 @@ from packages.storage.repositories.core import (
 )
 
 logger = logging.getLogger(__name__)
+
+_GRAPH_BATCH_SIZE = 2000
+_CALL_STAT_BY_STATUS = {
+    ResolutionStatus.RESOLVED: "resolved_calls",
+    ResolutionStatus.AMBIGUOUS: "ambiguous_calls",
+    ResolutionStatus.EXTERNAL: "external_calls",
+}
 
 _SOURCE_KINDS = {
     SymbolKind.CLASS,
@@ -279,24 +288,41 @@ def _execute(
     stats.update(edge_stats)
     monitor.emit("completed", file_count, file_count, "files persisted",
                  f"{edge_stats['references']} references; {edge_stats['edges']} edges")
+    del parsed, file_rows, key_to_version, resolution
 
-    for stage, step in _POST_GRAPH_STEPS:
-        set_stage(stage)
-        step_stats = step(session, repo_id, rev_id, root, settings)
-        stats.update(step_stats)
-        if stage == AnalysisStage.INDEXING and not settings.embeddings_enabled:
-            monitor.emit("skipped", detail="Embeddings disabled; no chunks or embeddings indexed.")
-        elif stage == AnalysisStage.INDEXING:
-            monitor.emit("completed", detail=f"{step_stats['chunks']} chunks indexed.")
-        elif stage == AnalysisStage.GIT_HISTORY and not settings.git_history_enabled:
-            monitor.emit("skipped", detail="Git history disabled; no commits indexed.")
-        elif stage == AnalysisStage.GIT_HISTORY and step_stats.get("git_available") is False:
-            monitor.emit("skipped", detail="No readable Git history; no commits indexed.")
-        elif stage == AnalysisStage.GIT_HISTORY:
-            monitor.emit("completed", detail=f"{step_stats['git_commits_indexed']} new commits indexed.")
+    set_stage(AnalysisStage.STATIC_ANALYSIS)
+    from packages.static_analysis import analyze_revision
+
+    graph = load_revision_graph(session, rev_id)
+    analysis = analyze_revision(session, repo_id, rev_id, graph=graph)
+    stats.update(analysis)
+    monitor.emit("completed", file_count, file_count, "files analyzed", f"{analysis['findings']} static findings.")
+
+    set_stage(AnalysisStage.INDEXING)
+    if settings.embeddings_enabled:
+        indexing = _index_revision(session, repo_id, graph, settings)
+        stats.update(indexing)
+        monitor.emit("completed", detail=f"{indexing['chunks']} chunks indexed.")
+    else:
+        stats.update({"chunks": 0, "embeddings": 0})
+        monitor.emit("skipped", detail="Embeddings disabled; no chunks or embeddings indexed.")
+    del graph
+
+    set_stage(AnalysisStage.GIT_HISTORY)
+    if settings.git_history_enabled:
+        from packages.git_intelligence import index_history
+
+        history = index_history(session, repo_id, root, max_commits=settings.git_max_commits)
+        stats.update(history)
+        if history["git_available"]:
+            monitor.emit(
+                "completed",
+                detail=f"{history['git_commits_indexed']} new commits indexed (limit: {settings.git_max_commits}).",
+            )
         else:
-            monitor.emit("completed", file_count, file_count, "files analyzed",
-                         f"{step_stats['findings']} static analysis findings.")
+            monitor.emit("skipped", detail="No readable Git history; no commits indexed.")
+    else:
+        monitor.emit("skipped", detail="Git history disabled; no commits indexed.")
 
     set_stage(AnalysisStage.PUBLISHING)
     return stats
@@ -326,45 +352,18 @@ def _diff_against_previous(
 
 
 def _index_revision(
-    session: Session, repo_id: uuid.UUID, rev_id: uuid.UUID, root: Path, settings: Settings
+    session: Session, repo_id: uuid.UUID, graph: RevisionGraph, settings: Settings
 ) -> dict[str, object]:
-    if not settings.embeddings_enabled:
-        return {"chunks": 0, "embeddings": 0}
     from packages.chunking import build_chunks, persist_chunks
     from packages.embeddings import build_embedding_provider, embed_chunks
-    from packages.graph.loader import load_revision_graph
 
-    graph = load_revision_graph(session, rev_id)
-    files = FileStore(session)
+    rev_id = graph.revision_id
     versions = list(SymbolStore(session).list_versions(rev_id))
-    chunks = build_chunks(versions, graph, files.path_map(rev_id), files.package_map(rev_id))
+    chunks = build_chunks(versions, graph)
     rows = persist_chunks(session, repo_id, rev_id, chunks)
     provider = build_embedding_provider(settings)
     result = embed_chunks(session, provider, repo_id, rev_id, rows, batch_size=settings.embedding_batch_size)
     return {"chunks": len(rows), "embedding_model": provider.model_name, **result}
-
-
-def _static_analysis(
-    session: Session, repo_id: uuid.UUID, rev_id: uuid.UUID, root: Path, settings: Settings
-) -> dict[str, object]:
-    from packages.static_analysis import analyze_revision
-    return analyze_revision(session, repo_id, rev_id)
-
-
-def _git_history(
-    session: Session, repo_id: uuid.UUID, rev_id: uuid.UUID, root: Path, settings: Settings
-) -> dict[str, object]:
-    if not settings.git_history_enabled:
-        return {}
-    from packages.git_intelligence import index_history
-    return index_history(session, repo_id, root, max_commits=settings.git_max_commits)
-
-
-_POST_GRAPH_STEPS = (
-    (AnalysisStage.STATIC_ANALYSIS, _static_analysis),
-    (AnalysisStage.INDEXING, _index_revision),
-    (AnalysisStage.GIT_HISTORY, _git_history),
-)
 
 
 def _parse(f: DiscoveredFile, source: str) -> ParsedFile:
@@ -485,9 +484,12 @@ def _persist_references_and_edges(
     monitor: ScanMonitor,
 ) -> dict[str, object]:
     resolved_by_key = {(r.file_path, r.reference_index): r for r in resolution.references}
-    ref_rows: list[SymbolReferenceRow] = []
-    edge_rows: list[EdgeRow] = []
-    seen_edges: set[tuple[uuid.UUID, uuid.UUID, str, uuid.UUID | None]] = set()
+    ref_rows: list[dict[str, object]] = []
+    edge_rows: list[dict[str, object]] = []
+    references = ReferenceStore(session)
+    edges = EdgeStore(session)
+    by_type: Counter[str] = Counter()
+    seen_structural_edges: set[tuple[uuid.UUID, uuid.UUID, EdgeType]] = set()
     call_stats = {
         "call_sites": 0,
         "resolved_calls": 0,
@@ -495,6 +497,14 @@ def _persist_references_and_edges(
         "unresolved_calls": 0,
         "external_calls": 0,
     }
+
+    def flush_batch() -> None:
+        if ref_rows:
+            references.insert_many(ref_rows)
+            ref_rows.clear()
+        if edge_rows:
+            edges.insert_many(edge_rows)
+            edge_rows.clear()
 
     def add_edge(
         src: uuid.UUID,
@@ -505,22 +515,26 @@ def _persist_references_and_edges(
         ref_id: uuid.UUID | None,
         meta: dict | None,
     ) -> None:
-        sig = (src, dst, edge_type.value, ref_id)
-        if sig in seen_edges:
-            return
-        seen_edges.add(sig)
+        if ref_id is None:
+            sig = (src, dst, edge_type)
+            if sig in seen_structural_edges:
+                return
+            seen_structural_edges.add(sig)
         edge_rows.append(
-            EdgeRow(
-                revision_id=rev_id,
-                source_symbol_version_id=src,
-                target_symbol_version_id=dst,
-                edge_type=edge_type.value,
-                resolution_status=status.value,
-                confidence=confidence,
-                reference_id=ref_id,
-                metadata_=meta,
-            )
+            {
+                "revision_id": rev_id,
+                "source_symbol_version_id": src,
+                "target_symbol_version_id": dst,
+                "edge_type": edge_type.value,
+                "resolution_status": status.value,
+                "confidence": confidence,
+                "reference_id": ref_id,
+                "metadata_": meta,
+            }
         )
+        by_type[edge_type.value] += 1
+        if len(edge_rows) >= _GRAPH_BATCH_SIZE:
+            flush_batch()
 
     # CONTAINS from declaration structure.
     for sv in versions.values():
@@ -530,7 +544,7 @@ def _persist_references_and_edges(
     monitor.emit("running", 0, len(parsed), "files prepared for persistence")
     for count, (f, p, _) in enumerate(parsed, 1):
         file_row = file_rows[f.path]
-        top_level = [versions[(f.path, s.local_id)] for s in p.symbols if s.parent_local_id is None]
+        top_level = dict.fromkeys(versions[(f.path, s.local_id)].id for s in p.symbols if s.parent_local_id is None)
         for i, ref in enumerate(p.references):
             res = resolved_by_key.get((f.path, i))
             status = res.status if res else ResolutionStatus.NOT_ATTEMPTED
@@ -539,33 +553,30 @@ def _persist_references_and_edges(
             evidence = dict(res.evidence) if res else {}
             if res and res.candidates:
                 evidence["candidates"] = [str(versions[c].id) for c in res.candidates if c in versions]
-            row = SymbolReferenceRow(
-                id=uuid.uuid4(),
-                revision_id=rev_id,
-                file_id=file_row.id,
-                source_symbol_version_id=source_sv.id if source_sv else None,
-                target_symbol_version_id=target_sv.id if target_sv else None,
-                reference_kind=ref.reference_kind.value,
-                text=ref.text[:4000],
-                resolution_status=status.value,
-                confidence=res.confidence if res else None,
-                start_line=ref.location.start_line,
-                end_line=ref.location.end_line,
-                start_column=ref.location.start_column,
-                end_column=ref.location.end_column,
-                resolver_name=resolution.resolver_name if res else None,
-                resolver_version=resolution.resolver_version if res else None,
-                evidence={**evidence, "member": ref.member_name, "receiver": ref.receiver_text} or None,
+            ref_id = uuid.uuid4()
+            ref_rows.append(
+                {
+                    "id": ref_id,
+                    "revision_id": rev_id,
+                    "file_id": file_row.id,
+                    "source_symbol_version_id": source_sv.id if source_sv else None,
+                    "target_symbol_version_id": target_sv.id if target_sv else None,
+                    "reference_kind": ref.reference_kind.value,
+                    "text": ref.text[:4000],
+                    "resolution_status": status.value,
+                    "confidence": res.confidence if res else None,
+                    "start_line": ref.location.start_line,
+                    "end_line": ref.location.end_line,
+                    "start_column": ref.location.start_column,
+                    "end_column": ref.location.end_column,
+                    "resolver_name": resolution.resolver_name if res else None,
+                    "resolver_version": resolution.resolver_version if res else None,
+                    "evidence": {**evidence, "member": ref.member_name, "receiver": ref.receiver_text},
+                }
             )
-            ref_rows.append(row)
             if ref.reference_kind.value == "CALL":
                 call_stats["call_sites"] += 1
-                bucket = {
-                    ResolutionStatus.RESOLVED: "resolved_calls",
-                    ResolutionStatus.AMBIGUOUS: "ambiguous_calls",
-                    ResolutionStatus.EXTERNAL: "external_calls",
-                }.get(status, "unresolved_calls")
-                call_stats[bucket] += 1
+                call_stats[_CALL_STAT_BY_STATUS.get(status, "unresolved_calls")] += 1
             if (
                 target_sv is not None
                 and res is not None
@@ -573,10 +584,12 @@ def _persist_references_and_edges(
                 and status is ResolutionStatus.RESOLVED
             ):
                 if res.edge_type is EdgeType.IMPORTS:
-                    for sv in top_level:
-                        add_edge(sv.id, target_sv.id, EdgeType.IMPORTS, status, res.confidence, row.id, None)
+                    for symbol_id in top_level:
+                        add_edge(symbol_id, target_sv.id, EdgeType.IMPORTS, status, res.confidence, ref_id, None)
                 elif source_sv is not None:
-                    add_edge(source_sv.id, target_sv.id, res.edge_type, status, res.confidence, row.id, None)
+                    add_edge(source_sv.id, target_sv.id, res.edge_type, status, res.confidence, ref_id, None)
+            if len(ref_rows) >= _GRAPH_BATCH_SIZE:
+                flush_batch()
         monitor.emit("running", count, len(parsed), "files prepared for persistence")
 
     for d in resolution.derived_edges:
@@ -584,9 +597,10 @@ def _persist_references_and_edges(
         if src is not None and dst is not None:
             add_edge(src.id, dst.id, d.edge_type, ResolutionStatus.RESOLVED, d.confidence, None, dict(d.evidence))
 
-    ReferenceStore(session).add_all(ref_rows)
-    EdgeStore(session).add_all(edge_rows)
-    by_type: dict[str, int] = {}
-    for e in edge_rows:
-        by_type[e.edge_type] = by_type.get(e.edge_type, 0) + 1
-    return {**call_stats, "references": len(ref_rows), "edges": len(edge_rows), "edges_by_type": by_type}
+    flush_batch()
+    return {
+        **call_stats,
+        "references": sum(len(p.references) for _, p, _ in parsed),
+        "edges": by_type.total(),
+        "edges_by_type": dict(by_type),
+    }

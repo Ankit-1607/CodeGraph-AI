@@ -108,3 +108,22 @@ def test_postgres_publication_error_rolls_back(postgres_factory, test_settings, 
         run = AnalysisRunStore(session).get(failed.analysis_run_id)
         assert run is not None and run.stage == AnalysisStage.PUBLISHING
         assert run.error_code == "InvalidTextRepresentation" and run.error_message == failed.error
+
+
+@pytest.mark.integration
+def test_postgres_copy_error_rolls_back(postgres_factory, test_settings, monkeypatch):
+    original = EdgeStore.insert_many
+
+    def corrupt_target(store, rows):
+        first, *rest = rows
+        original(store, [{**first, "target_symbol_version_id": uuid4()}, *rest])
+
+    monkeypatch.setattr(EdgeStore, "insert_many", corrupt_target)
+    failed = scan_local_repository(FIXTURE_REPO, session_factory=postgres_factory, settings=test_settings)
+    assert failed.status is AnalysisRunStatus.FAILED
+    assert failed.error is not None and "GRAPH:" in failed.error and "SQLSTATE 23503" in failed.error
+    assert "COPY" not in failed.error and "Key (" not in failed.error
+    with postgres_factory() as session:
+        assert RevisionStore(session).get(failed.revision_id).state == RevisionState.FAILED
+        assert RevisionStore(session).get_active(failed.repository_id) is None
+        assert ReferenceStore(session).status_counts(failed.revision_id) == {}

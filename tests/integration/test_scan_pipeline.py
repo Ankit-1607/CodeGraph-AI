@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from packages.core.enums import AnalysisStage, EdgeType, ParseStatus, ResolutionStatus, RevisionState
@@ -7,6 +8,7 @@ from packages.graph.loader import load_revision_graph
 from packages.graph.queries import get_callees, get_callers
 from packages.ingestion.pipeline import ScanSummary, scan_local_repository
 from packages.ingestion.progress import ScanProgress
+from packages.storage.models.core import EdgeRow
 from packages.storage.repositories.core import (
     AnalysisRunStore,
     FileStore,
@@ -159,6 +161,22 @@ def test_scan_progress_reports_fallback_and_skips(session_factory, test_settings
     detail = completed[AnalysisStage.RESOLVING].detail
     assert detail and "lexical fallback" in detail and "0/1 calls" in detail
     assert {e.stage for e in events if e.state == "skipped"} == {AnalysisStage.INDEXING, AnalysisStage.GIT_HISTORY}
+
+
+def test_graph_does_not_use_locations_from_another_revision(session_factory, test_settings) -> None:
+    first = scan_local_repository(FIXTURE_REPO, session_factory=session_factory, settings=test_settings)
+    second = scan_local_repository(FIXTURE_REPO, session_factory=session_factory, settings=test_settings)
+    assert first.status == second.status == "SUCCEEDED"
+    with session_factory.begin() as session:
+        edges = select(EdgeRow).where(EdgeRow.edge_type == EdgeType.CALLS).limit(1)
+        old = session.scalars(edges.where(EdgeRow.revision_id == first.revision_id)).one()
+        current = session.scalars(edges.where(EdgeRow.revision_id == second.revision_id)).one()
+        assert old.reference_id is not None
+        current.reference_id = old.reference_id
+        session.flush()
+        graph = load_revision_graph(session, second.revision_id)
+        edge = graph.edges[current.id]
+        assert edge.file_path is None and edge.start_line is None and edge.end_line is None
 
 
 def test_failed_scan_leaves_previous_revision_active(session_factory, test_settings, tmp_path) -> None:

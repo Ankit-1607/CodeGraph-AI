@@ -2,6 +2,7 @@
 
 import re
 
+from psycopg import Error as PsycopgError
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from packages.core.enums import AnalysisStage
@@ -10,8 +11,8 @@ from packages.core.exceptions import IngestionError
 
 def scan_error(stage: AnalysisStage, exc: Exception) -> tuple[str, str]:
     code = type(exc).__name__
-    if isinstance(exc, DBAPIError):
-        driver = exc.orig
+    if isinstance(exc, (DBAPIError, PsycopgError)):
+        driver = exc.orig if isinstance(exc, DBAPIError) else exc
         code = type(driver).__name__
         state = getattr(driver, "sqlstate", None)
         sqlstate = f", SQLSTATE {state}" if isinstance(state, str) and re.fullmatch(r"[A-Z0-9]{5}", state) else ""

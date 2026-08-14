@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
@@ -57,10 +58,12 @@ def build_chunk_text(
 def build_chunks(
     versions: list[SymbolVersionRow],
     graph: RevisionGraph,
-    file_paths: dict[uuid.UUID, str],
-    packages: dict[uuid.UUID, str | None],
 ) -> list[Chunk]:
     by_id = {v.id: v for v in versions}
+    members: dict[uuid.UUID, list[SymbolVersionRow]] = defaultdict(list)
+    for v in versions:
+        if v.parent_symbol_version_id is not None:
+            members[v.parent_symbol_version_id].append(v)
     chunks: list[Chunk] = []
     for v in versions:
         kind = SymbolKind(v.kind)
@@ -74,10 +77,13 @@ def build_chunks(
                 if graph.has_node(e.target_symbol_version_id)
             }
         )
-        source = v.source_text if kind in {SymbolKind.METHOD, SymbolKind.CONSTRUCTOR} else _type_outline(v, by_id)
+        source = (
+            v.source_text if kind in {SymbolKind.METHOD, SymbolKind.CONSTRUCTOR} else _type_outline(v, members[v.id])
+        )
+        node = graph.node(v.id)
         text = build_chunk_text(
-            file_path=file_paths.get(v.file_id, ""),
-            package=packages.get(v.file_id),
+            file_path=node.file_path,
+            package=node.package,
             parent=parent.qualified_name if parent else None,
             qualified_name=v.qualified_name,
             kind=v.kind,
@@ -97,10 +103,10 @@ def build_chunks(
     return chunks
 
 
-def _type_outline(v: SymbolVersionRow, by_id: dict[uuid.UUID, SymbolVersionRow]) -> str:
+def _type_outline(v: SymbolVersionRow, members: list[SymbolVersionRow]) -> str:
     """Types are summarized by their member signatures rather than full bodies (bounded size)."""
-    members = sorted((m for m in by_id.values() if m.parent_symbol_version_id == v.id), key=lambda m: m.start_line)
-    lines = [f"{m.kind} {m.signature or m.name}" for m in members[:60]]
+    ordered = sorted(members, key=lambda m: m.start_line)
+    lines = [f"{m.kind} {m.signature or m.name}" for m in ordered[:60]]
     header = (v.source_text or "").splitlines()[:3]
     return "\n".join(header + lines)
 
