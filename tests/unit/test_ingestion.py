@@ -49,6 +49,22 @@ def test_discovery_limits(tmp_path: Path) -> None:
     assert "bin.java" in reasons
 
 
+def test_discovery_only_resolves_paths_for_supported_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from packages.ingestion import scanner
+
+    (tmp_path / "Keep.java").write_text("class Keep {}", encoding="utf-8")
+    for i in range(255):
+        (tmp_path / f"skip-{i}.txt").touch()
+    guard = Mock(wraps=scanner._assert_inside_root)
+    monkeypatch.setattr(scanner, "_assert_inside_root", guard)
+    progress: list[int] = []
+    result = discover_files(tmp_path, max_file_size_bytes=1000, max_files=1000, on_progress=progress.append)
+    assert [f.path for f in result.files] == ["Keep.java"]
+    assert len(result.skipped) == 255 and {f.reason for f in result.skipped} == {"unsupported_language"}
+    guard.assert_called_once_with(tmp_path, tmp_path / "Keep.java")
+    assert progress == [256]
+
+
 @pytest.mark.skipif(os.name == "nt", reason="symlink creation needs privileges on Windows")
 def test_symlinks_are_not_followed(tmp_path: Path) -> None:
     outside = tmp_path / "outside"

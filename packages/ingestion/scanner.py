@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -56,23 +56,26 @@ def discover_files(
     max_files: int,
     extra_ignored_dirs: frozenset[str] = frozenset(),
     languages: frozenset[Language] = SUPPORTED_LANGUAGES,
+    on_progress: Callable[[int], None] | None = None,
 ) -> DiscoveryResult:
     """Walk `root` without following symlinks, keeping only supported, non-binary source files."""
     result = DiscoveryResult(root=root)
     for abs_path in _walk(root, extra_ignored_dirs):
         result.total_seen += 1
+        if on_progress is not None and result.total_seen % 256 == 0:
+            on_progress(result.total_seen)
         rel = normalize_repo_path(str(abs_path.relative_to(root)))
         if len(result.files) >= max_files:
             result.skipped.append(SkippedFile(rel, "max_files_exceeded"))
+            continue
+        language = detect_language(rel)
+        if language not in languages:
+            result.skipped.append(SkippedFile(rel, "unsupported_language"))
             continue
         try:
             _assert_inside_root(root, abs_path)
         except UnsafePathError:
             result.skipped.append(SkippedFile(rel, "outside_root"))
-            continue
-        language = detect_language(rel)
-        if language not in languages:
-            result.skipped.append(SkippedFile(rel, "unsupported_language"))
             continue
         try:
             size = abs_path.stat().st_size
@@ -103,24 +106,32 @@ def discover_files(
     return result
 
 
-def read_source(file: DiscoveredFile) -> str:
-    return file.absolute_path.read_bytes().decode("utf-8", errors="replace")
+def read_source(file: DiscoveredFile, *, verify_hash: bool = False) -> str:
+    data = file.absolute_path.read_bytes()
+    if verify_hash and hashlib.sha256(data).hexdigest() != file.content_hash:
+        raise IngestionError("source files changed after discovery; stop edits and rerun the scan")
+    return data.decode("utf-8", errors="replace")
 
 
 def _walk(root: Path, extra_ignored: frozenset[str]) -> Iterator[Path]:
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(
-            d for d in dirnames if not is_ignored_dir(d, extra_ignored) and not _is_symlink(dirpath, d)
-        )
-        for filename in sorted(filenames):
-            candidate = Path(dirpath) / filename
-            if candidate.is_symlink():
+    pending = [root]
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as children:
+                entries = sorted(children, key=lambda entry: entry.name)
+        except OSError as exc:
+            raise IngestionError("cannot enumerate a repository directory; check access and retry") from exc
+        directories: list[Path] = []
+        for entry in entries:
+            if entry.is_symlink():
                 continue
-            yield candidate
-
-
-def _is_symlink(dirpath: str, name: str) -> bool:
-    return (Path(dirpath) / name).is_symlink()
+            if entry.is_dir(follow_symlinks=False):
+                if not is_ignored_dir(entry.name, extra_ignored) and not entry.is_junction():
+                    directories.append(Path(entry.path))
+            else:
+                yield Path(entry.path)
+        pending.extend(reversed(directories))
 
 
 def _assert_inside_root(root: Path, candidate: Path) -> None:

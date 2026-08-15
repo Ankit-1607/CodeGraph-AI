@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from itertools import batched
 
 import psycopg
 from psycopg import sql
 from psycopg.types.json import Jsonb
-from sqlalchemy import Row, case, func, insert, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy import Row, Table, case, func, insert, or_, select, update
+from sqlalchemy.orm import Session, load_only
 
 from packages.core.enums import (
     AnalysisRunStatus,
@@ -279,6 +279,28 @@ class FileStore:
     def list(self, revision_id: uuid.UUID) -> Sequence[FileRow]:
         return self.s.scalars(select(FileRow).where(FileRow.revision_id == revision_id).order_by(FileRow.path)).all()
 
+    def with_symbols_in_batches(
+        self, revision_id: uuid.UUID, batch_size: int
+    ) -> Iterator[tuple[Sequence[FileRow], Sequence[SymbolVersionRow]]]:
+        stmt = (
+            select(FileRow)
+            .options(load_only(FileRow.path, FileRow.package, FileRow.parse_status, FileRow.diagnostics))
+            .where(FileRow.revision_id == revision_id)
+            .order_by(FileRow.path)
+            .limit(batch_size)
+        )
+        after: str | None = None
+        while True:
+            files = self.s.scalars(stmt if after is None else stmt.where(FileRow.path > after)).all()
+            if not files:
+                return
+            symbols = self.s.scalars(
+                select(SymbolVersionRow)
+                .where(SymbolVersionRow.revision_id == revision_id, SymbolVersionRow.file_id.in_([f.id for f in files]))
+            ).all()
+            yield files, symbols
+            after = files[-1].path
+
     def path_map(self, revision_id: uuid.UUID) -> dict[uuid.UUID, str]:
         rows = self.s.execute(select(FileRow.id, FileRow.path).where(FileRow.revision_id == revision_id))
         return dict(rows.all())
@@ -309,19 +331,17 @@ class SymbolStore:
             ).all()
             existing.update({r.stable_key: r for r in rows})
         new_rows = [
-            SymbolRow(repository_id=repository_id, language=language, kind=kind, stable_key=key)
+            SymbolRow(id=uuid.uuid4(), repository_id=repository_id, language=language, kind=kind, stable_key=key)
             for key, kind in wanted.items()
             if key not in existing
         ]
         if new_rows:
-            self.s.add_all(new_rows)
-            self.s.flush()
+            _persist_symbol_rows(self.s, SymbolRow, new_rows)
             existing.update({r.stable_key: r for r in new_rows})
         return existing
 
     def add_versions(self, rows: Iterable[SymbolVersionRow]) -> None:
-        self.s.add_all(list(rows))
-        self.s.flush()
+        _persist_symbol_rows(self.s, SymbolVersionRow, list(rows))
 
     def get_version(self, symbol_version_id: uuid.UUID) -> SymbolVersionRow:
         row = self.s.get(SymbolVersionRow, symbol_version_id)
@@ -483,18 +503,48 @@ def _insert_graph_batch(
         session.execute(insert(model), rows, execution_options={"render_nulls": True}).close()
         return
 
-    table = model.__table__
-    schema = connection.schema_for_object(table)
-    target = sql.Identifier(schema, table.name) if schema is not None else sql.Identifier(table.name)
     json_key = "metadata_" if model is EdgeRow else "evidence"
     keys = tuple(key for key in rows[0] if key not in {"id", json_key})
     columns = ("id", "created_at", *keys, "metadata" if model is EdgeRow else "evidence")
+    _copy_rows(
+        session, driver, model.__table__, columns,
+        ((row["id"] if "id" in row else uuid.uuid4(), utcnow(),
+          *(row[key] for key in keys), Jsonb(row[json_key])) for row in rows),
+    )
+
+
+def _persist_symbol_rows(
+    session: Session, model: type[SymbolRow] | type[SymbolVersionRow], rows: Sequence[SymbolRow | SymbolVersionRow]
+) -> None:
+    if not rows:
+        return
+    driver = session.connection().connection.driver_connection
+    if not isinstance(driver, psycopg.Connection):
+        session.add_all(rows)
+        session.flush()
+        return
+
+    attrs = [attr for attr in model.__mapper__.column_attrs if attr.key != "created_at"]
+
+    def values(row: SymbolRow | SymbolVersionRow) -> tuple[object, ...]:
+        return (utcnow(), *(Jsonb(getattr(row, attr.key)) if attr.key == "metadata_" else getattr(row, attr.key)
+                            for attr in attrs))
+
+    columns = ("created_at", *(attr.columns[0].name for attr in attrs))
+    _copy_rows(session, driver, model.__table__, columns, (values(row) for row in rows))
+
+
+def _copy_rows(
+    session: Session, driver: psycopg.Connection, table: Table, columns: Sequence[str],
+    rows: Iterable[tuple[object, ...]],
+) -> None:
+    schema = session.connection().schema_for_object(table)
+    target = sql.Identifier(schema, table.name) if schema is not None else sql.Identifier(table.name)
     statement = sql.SQL("COPY {} ({}) FROM STDIN").format(target, sql.SQL(", ").join(map(sql.Identifier, columns)))
     # Use the session's connection so COPY and revision publication roll back together.
     with driver.cursor() as cursor, cursor.copy(statement) as copy:
         for row in rows:
-            row_id = row["id"] if "id" in row else uuid.uuid4()
-            copy.write_row((row_id, utcnow(), *(row[key] for key in keys), Jsonb(row[json_key])))
+            copy.write_row(row)
 
 
 def _escape_like(value: str) -> str:

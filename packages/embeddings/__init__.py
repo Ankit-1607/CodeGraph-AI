@@ -7,6 +7,7 @@ import math
 import re
 import uuid
 from collections.abc import Sequence
+from functools import lru_cache
 from typing import Protocol
 
 import httpx
@@ -105,6 +106,7 @@ class HashingEmbeddingProvider:
     def __init__(self, dimensions: int = 256) -> None:
         self.dimensions = dimensions
         self.model_name = f"hashing-v1-{dimensions}"
+        self._feature_index = lru_cache(maxsize=32768)(self._index)
 
     def _index(self, token: str) -> tuple[int, float]:
         h = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
@@ -119,7 +121,7 @@ class HashingEmbeddingProvider:
             tokens = tokenize(text)
             features = tokens + [f"{a}_{b}" for a, b in zip(tokens, tokens[1:], strict=False)]
             for f in features:
-                idx, sign = self._index(f)
+                idx, sign = self._feature_index(f)
                 vec[idx] += sign
             norm = math.sqrt(sum(x * x for x in vec)) or 1.0
             vectors.append([round(x / norm, 6) for x in vec])
@@ -179,13 +181,14 @@ def embed_chunks(
     batch_size: int = 64,
 ) -> dict[str, int]:
     """Embed chunks, reusing vectors for identical (content_hash, model) from earlier revisions."""
-    hashes = {c.content_hash for c in chunks}
+    hashes = list({c.content_hash for c in chunks})
     reusable: dict[str, list] = {}
     for start in range(0, len(hashes), 500):
-        batch = list(hashes)[start : start + 500]
+        batch = hashes[start : start + 500]
         rows = session.execute(
             select(EmbeddingRow.content_hash, EmbeddingRow.vector).where(
                 EmbeddingRow.repository_id == repository_id,
+                EmbeddingRow.revision_id != revision_id,
                 EmbeddingRow.embedding_model == provider.model_name,
                 EmbeddingRow.content_hash.in_(batch),
             )

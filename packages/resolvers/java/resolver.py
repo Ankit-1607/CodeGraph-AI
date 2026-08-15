@@ -8,6 +8,7 @@ captured by the parser. Anything the strategy cannot prove stays UNRESOLVED or E
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 
 from packages.core.enums import EdgeType, ReferenceKind, ResolutionStatus, SymbolKind
@@ -65,53 +66,58 @@ _JAVA_LANG = {
 @dataclass
 class _TypeInfo:
     key: SymbolKey
-    symbol: ParsedSymbol
-    file: ParsedFile
-    methods: dict[str, list[tuple[SymbolKey, ParsedSymbol]]] = field(default_factory=lambda: defaultdict(list))
-    constructors: list[tuple[SymbolKey, ParsedSymbol]] = field(default_factory=list)
-    fields: dict[str, tuple[SymbolKey, ParsedSymbol]] = field(default_factory=dict)
+    parents: tuple[str, ...]
+    file: _FileScope
+    methods: dict[str, list[tuple[SymbolKey, tuple[str, ...]]]] = field(default_factory=lambda: defaultdict(list))
+    constructors: list[tuple[SymbolKey, tuple[str, ...]]] = field(default_factory=list)
+    fields: dict[str, str | None] = field(default_factory=dict)
     supertypes: list[str] = field(default_factory=list)  # qualified names, resolved later
     external_supertypes: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True, slots=True)
+class _FileScope:
+    package: str | None
+    imports: tuple[str, ...]
+
+
 class _Index:
-    def __init__(self, files: list[ParsedFile]) -> None:
-        self.files = files
+    def __init__(self, files: Iterable[ParsedFile]) -> None:
         self.types: dict[str, _TypeInfo] = {}
         self.by_simple_name: dict[str, list[str]] = defaultdict(list)
-        self.symbols: dict[SymbolKey, ParsedSymbol] = {}
         self.type_of_symbol: dict[SymbolKey, str] = {}  # declaring type qualified name
+        self.packages: set[str] = set()
         for file in files:
-            local_to_type: dict[str, str] = {}
-            for sym in file.symbols:
+            self.add(file)
+
+    def add(self, file: ParsedFile) -> None:
+        scope = _FileScope(file.package, tuple(file.imports))
+        local_to_type: dict[str, str] = {}
+        for sym in file.symbols:
+            if sym.kind in _TYPE_KINDS:
                 key = (file.path, sym.local_id)
-                self.symbols[key] = sym
-                if sym.kind in _TYPE_KINDS:
-                    info = _TypeInfo(key=key, symbol=sym, file=file)
-                    self.types[sym.qualified_name] = info
-                    self.by_simple_name[sym.name].append(sym.qualified_name)
-                    local_to_type[sym.local_id] = sym.qualified_name
-            for sym in file.symbols:
-                if sym.parent_local_id is None or sym.kind in _TYPE_KINDS:
-                    continue
-                owner_qn = local_to_type.get(sym.parent_local_id)
-                if owner_qn is None:
-                    # Member of a field initializer / nested scope; climb to the owning type.
-                    owner_qn = self._owning_type(file, sym, local_to_type)
-                if owner_qn is None:
-                    continue
-                key = (file.path, sym.local_id)
-                self.type_of_symbol[key] = owner_qn
-                info = self.types[owner_qn]
-                if sym.kind is SymbolKind.METHOD:
-                    info.methods[sym.name].append((key, sym))
-                elif sym.kind is SymbolKind.CONSTRUCTOR:
-                    info.constructors.append((key, sym))
-                elif sym.kind is SymbolKind.FIELD:
-                    info.fields[sym.name] = (key, sym)
-            for sym in file.symbols:
-                if sym.kind in _TYPE_KINDS and sym.parent_local_id is not None:
-                    self.type_of_symbol[(file.path, sym.local_id)] = local_to_type.get(sym.parent_local_id, "")
+                self.types[sym.qualified_name] = _TypeInfo(key, (*sym.extends, *sym.implements), scope)
+                self.by_simple_name[sym.name].append(sym.qualified_name)
+                self.packages.add(sym.qualified_name.rsplit(".", 1)[0])
+                local_to_type[sym.local_id] = sym.qualified_name
+        for sym in file.symbols:
+            if sym.parent_local_id is None:
+                continue
+            key = (file.path, sym.local_id)
+            if sym.kind in _TYPE_KINDS:
+                self.type_of_symbol[key] = local_to_type.get(sym.parent_local_id, "")
+                continue
+            owner_qn = local_to_type.get(sym.parent_local_id) or self._owning_type(file, sym, local_to_type)
+            if owner_qn is None:
+                continue
+            self.type_of_symbol[key] = owner_qn
+            info = self.types[owner_qn]
+            if sym.kind is SymbolKind.METHOD:
+                info.methods[sym.name].append((key, tuple(sym.parameter_types or ())))
+            elif sym.kind is SymbolKind.CONSTRUCTOR:
+                info.constructors.append((key, tuple(sym.parameter_types or ())))
+            elif sym.kind is SymbolKind.FIELD:
+                info.fields[sym.name] = sym.type_text
 
     @staticmethod
     def _owning_type(file: ParsedFile, sym: ParsedSymbol, local_to_type: dict[str, str]) -> str | None:
@@ -131,19 +137,19 @@ class JavaResolver:
     version = RESOLVER_VERSION
 
     def resolve(self, files: list[ParsedFile], *, sources: dict[str, str] | None = None) -> ResolutionOutput:
+        scan = self.prepare(files)
+        results = [reference for file in files for reference in scan.references(file)]
+        return ResolutionOutput(self.name, self.version, results, list(scan.overrides()))
+
+    def prepare(self, files: Iterable[ParsedFile]) -> _PreparedResolution:
         index = _Index(files)
         self._link_supertypes(index)
-        results: list[ResolvedReference] = []
-        for file in files:
-            for i, ref in enumerate(file.references):
-                results.append(self._resolve_reference(index, file, i, ref))
-        derived = self._overrides(index)
-        return ResolutionOutput(self.name, self.version, results, derived)
+        return _PreparedResolution(self, index)
 
     # -- type resolution -----------------------------------------------------------------
 
     def _resolve_type_name(
-        self, index: _Index, file: ParsedFile, name: str, enclosing: str | None
+        self, index: _Index, file: ParsedFile | _FileScope, name: str, enclosing: str | None
     ) -> tuple[ResolutionStatus, str | None, str]:
         """Returns (status, qualified name or None, strategy)."""
         base = erase_generics(name).rstrip("[]")
@@ -200,7 +206,7 @@ class JavaResolver:
     def _link_supertypes(self, index: _Index) -> None:
         for info in index.types.values():
             enclosing = index.type_of_symbol.get(info.key) or None
-            for name in [*info.symbol.extends, *info.symbol.implements]:
+            for name in info.parents:
                 status, qn, _ = self._resolve_type_name(index, info.file, name, enclosing)
                 if status is ResolutionStatus.RESOLVED and qn:
                     info.supertypes.append(qn)
@@ -230,13 +236,14 @@ class JavaResolver:
 
     # -- reference resolution ------------------------------------------------------------
 
-    def _resolve_reference(self, index: _Index, file: ParsedFile, i: int, ref: ParsedReference) -> ResolvedReference:
-        source_key: SymbolKey | None = (file.path, ref.source_local_id) if ref.source_local_id else None
-        enclosing = self._enclosing_type(index, file, ref.source_local_id)
-
+    def _resolve_reference(
+        self, index: _Index, file: ParsedFile, symbols: dict[str, ParsedSymbol], i: int, ref: ParsedReference
+    ) -> ResolvedReference:
         if ref.reference_kind is ReferenceKind.IMPORT:
             return self._resolve_import(index, file, i, ref)
 
+        source = symbols.get(ref.source_local_id) if ref.source_local_id is not None else None
+        enclosing = self._enclosing_type(index, file.path, symbols, source)
         if ref.reference_kind in {ReferenceKind.TYPE_REFERENCE, ReferenceKind.EXTENDS, ReferenceKind.IMPLEMENTS}:
             status, qn, strategy = self._resolve_type_name(index, file, ref.member_name or ref.text, enclosing)
             edge_type = {
@@ -259,7 +266,7 @@ class JavaResolver:
         if ref.reference_kind is ReferenceKind.CALL:
             if ref.metadata.get("constructor"):
                 return self._resolve_constructor(index, file, i, ref, enclosing)
-            return self._resolve_call(index, file, i, ref, source_key, enclosing)
+            return self._resolve_call(index, file, i, ref, source, enclosing)
 
         return ResolvedReference(file.path, i, ResolutionStatus.NOT_ATTEMPTED)
 
@@ -267,7 +274,7 @@ class JavaResolver:
         name = ref.text
         if name.endswith(".*"):
             pkg = name[:-2]
-            internal = any(qn.rsplit(".", 1)[0] == pkg for qn in index.types)
+            internal = pkg in index.packages
             return ResolvedReference(
                 file.path,
                 i,
@@ -305,7 +312,7 @@ class JavaResolver:
         if status is not ResolutionStatus.RESOLVED or qn is None:
             return ResolvedReference(file.path, i, status, evidence={"strategy": strategy, "kind": "constructor"})
         info = index.types[qn]
-        matching = [(k, s) for k, s in info.constructors if len(s.parameter_types or []) == ref.argument_count]
+        matching = [(k, params) for k, params in info.constructors if len(params) == ref.argument_count]
         if len(matching) == 1:
             return ResolvedReference(
                 file.path,
@@ -348,7 +355,7 @@ class JavaResolver:
         file: ParsedFile,
         i: int,
         ref: ParsedReference,
-        source_key: SymbolKey | None,
+        source: ParsedSymbol | None,
         enclosing: str | None,
     ) -> ResolvedReference:
         name = ref.member_name or ""
@@ -365,7 +372,7 @@ class JavaResolver:
             return self._select_method(index, file, i, ref, enclosing, include_self=False, strategy="super")
 
         if receiver_node == "identifier":
-            declared = self._declared_type_of(index, file, source_key, enclosing, receiver)
+            declared = self._declared_type_of(index, source, enclosing, receiver)
             if declared is not None:
                 status, qn, strategy = self._resolve_type_name(index, file, declared, enclosing)
                 if status is ResolutionStatus.RESOLVED and qn:
@@ -397,7 +404,7 @@ class JavaResolver:
 
         if receiver_node == "field_access" and receiver.startswith("this."):
             field_name = receiver[len("this.") :]
-            declared = self._declared_type_of(index, file, None, enclosing, field_name)
+            declared = self._declared_type_of(index, None, enclosing, field_name)
             if declared is not None:
                 status, qn, strategy = self._resolve_type_name(index, file, declared, enclosing)
                 if status is ResolutionStatus.RESOLVED and qn:
@@ -410,14 +417,12 @@ class JavaResolver:
         )
 
     def _declared_type_of(
-        self, index: _Index, file: ParsedFile, source_key: SymbolKey | None, enclosing: str | None, name: str
+        self, index: _Index, source: ParsedSymbol | None, enclosing: str | None, name: str
     ) -> str | None:
-        if source_key is not None:
-            sym = index.symbols.get(source_key)
-            if sym is not None:
-                local_types = sym.metadata.get("local_types") or {}
-                if isinstance(local_types, dict) and name in local_types:
-                    return str(local_types[name])
+        if source is not None:
+            local_types = source.metadata.get("local_types")
+            if isinstance(local_types, dict) and name in local_types:
+                return str(local_types[name])
         current = enclosing
         while current:
             info = index.types.get(current)
@@ -426,7 +431,7 @@ class JavaResolver:
             for qn in [current, *self._supertype_chain(index, current)]:
                 t = index.types.get(qn)
                 if t and name in t.fields:
-                    return t.fields[name][1].type_text
+                    return t.fields[name]
             parent_key = index.type_of_symbol.get(info.key)
             current = parent_key or None
         return None
@@ -444,7 +449,7 @@ class JavaResolver:
     ) -> ResolvedReference:
         name = ref.member_name or ""
         search = ([type_qn] if include_self else []) + self._supertype_chain(index, type_qn)
-        candidates: list[tuple[SymbolKey, ParsedSymbol]] = []
+        candidates: list[tuple[SymbolKey, tuple[str, ...]]] = []
         for qn in search:
             info = index.types.get(qn)
             if info is None:
@@ -467,9 +472,9 @@ class JavaResolver:
             return ResolvedReference(
                 file.path, i, status, evidence={"strategy": strategy, "type": type_qn, "method": name}
             )
-        by_arity = [c for c in candidates if len(c[1].parameter_types or []) == ref.argument_count]
+        by_arity = [c for c in candidates if len(c[1]) == ref.argument_count]
         if not by_arity:
-            varargs = [c for c in candidates if any(t.endswith("...") for t in (c[1].parameter_types or []))]
+            varargs = [c for c in candidates if any(t.endswith("...") for t in c[1])]
             by_arity = varargs
         if len(by_arity) == 1:
             return ResolvedReference(
@@ -500,37 +505,46 @@ class JavaResolver:
         )
 
     @staticmethod
-    def _enclosing_type(index: _Index, file: ParsedFile, local_id: str | None) -> str | None:
-        if local_id is None:
-            return None
-        sym = file.symbol_by_local_id(local_id)
+    def _enclosing_type(
+        index: _Index, path: str, symbols: dict[str, ParsedSymbol], sym: ParsedSymbol | None
+    ) -> str | None:
         while sym is not None:
             if sym.kind in _TYPE_KINDS:
                 return sym.qualified_name
-            owner = index.type_of_symbol.get((file.path, sym.local_id))
+            owner = index.type_of_symbol.get((path, sym.local_id))
             if owner:
                 return owner
-            sym = file.symbol_by_local_id(sym.parent_local_id) if sym.parent_local_id else None
+            sym = symbols.get(sym.parent_local_id) if sym.parent_local_id else None
         return None
 
     # -- derived edges -------------------------------------------------------------------
 
-    def _overrides(self, index: _Index) -> list[DerivedEdge]:
-        edges: list[DerivedEdge] = []
+    def _overrides(self, index: _Index) -> Iterator[DerivedEdge]:
         for qn, info in index.types.items():
             chain = self._supertype_chain(index, qn)
             if not chain:
                 continue
             for name, methods in info.methods.items():
-                for key, sym in methods:
-                    arity = len(sym.parameter_types or [])
+                for key, params in methods:
+                    arity = len(params)
                     for super_qn in chain:
                         super_info = index.types.get(super_qn)
                         if super_info is None:
                             continue
-                        for skey, ssym in super_info.methods.get(name, []):
-                            if len(ssym.parameter_types or []) == arity:
-                                edges.append(
-                                    DerivedEdge(key, skey, EdgeType.OVERRIDES, 0.9, {"strategy": "name-arity"})
-                                )
-        return edges
+                        for skey, super_params in super_info.methods.get(name, []):
+                            if len(super_params) == arity:
+                                yield DerivedEdge(key, skey, EdgeType.OVERRIDES, 0.9, {"strategy": "name-arity"})
+
+
+@dataclass(frozen=True)
+class _PreparedResolution:
+    resolver: JavaResolver
+    index: _Index
+
+    def references(self, file: ParsedFile) -> Iterator[ResolvedReference]:
+        symbols = {symbol.local_id: symbol for symbol in file.symbols}
+        for i, ref in enumerate(file.references):
+            yield self.resolver._resolve_reference(self.index, file, symbols, i, ref)
+
+    def overrides(self) -> Iterator[DerivedEdge]:
+        return self.resolver._overrides(self.index)

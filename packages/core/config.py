@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     # Registering arbitrary local filesystem paths over HTTP is a dev-only convenience.
     allow_local_repository_paths: bool = False
     java_resolver_mode: Literal["auto", "lexical", "javaparser"] = "auto"
+    lexical_scan_batch_files: int = Field(default=0, ge=0, le=500)
     java_resolver_jar: Path = Path("packages/resolvers/java/worker/target/codegraph-java-resolver.jar")
     java_resolver_timeout_seconds: float = Field(default=120.0, gt=0)
     java_resolver_max_files: int = Field(default=5_000, gt=0)

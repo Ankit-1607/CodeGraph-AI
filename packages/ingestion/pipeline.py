@@ -7,9 +7,11 @@ import logging
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
+from itertools import batched
 from pathlib import Path
+from tempfile import TemporaryFile
 
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -37,8 +39,9 @@ from packages.ingestion.scanner import (
     resolve_repository_root,
 )
 from packages.parsers.registry import get_parser_for_language
-from packages.resolvers.base import ResolutionOutput, SymbolKey
+from packages.resolvers.base import DerivedEdge, ResolvedReference, SymbolKey
 from packages.resolvers.java.hybrid_resolver import JavaSemanticResolver
+from packages.resolvers.java.resolver import JavaResolver
 from packages.storage.database import get_session_factory
 from packages.storage.models.core import FileRow, SymbolVersionRow
 from packages.storage.repositories.core import (
@@ -54,6 +57,14 @@ from packages.storage.repositories.core import (
 logger = logging.getLogger(__name__)
 
 _GRAPH_BATCH_SIZE = 2000
+_SYMBOL_STATS = (
+    (SymbolKind.CLASS, "classes"),
+    (SymbolKind.INTERFACE, "interfaces"),
+    (SymbolKind.ENUM, "enums"),
+    (SymbolKind.METHOD, "methods"),
+    (SymbolKind.CONSTRUCTOR, "constructors"),
+    (SymbolKind.FIELD, "fields"),
+)
 _CALL_STAT_BY_STATUS = {
     ResolutionStatus.RESOLVED: "resolved_calls",
     ResolutionStatus.AMBIGUOUS: "ambiguous_calls",
@@ -205,8 +216,12 @@ def _execute(
     monitor: ScanMonitor,
 ) -> dict[str, object]:
     set_stage(AnalysisStage.DISCOVERY)
+    batch_size = settings.lexical_scan_batch_files
+    if batch_size and settings.java_resolver_mode != "lexical":
+        raise IngestionError("LEXICAL_SCAN_BATCH_FILES requires JAVA_RESOLVER_MODE=lexical")
     discovery = discover_files(
-        root, max_file_size_bytes=settings.max_file_size_bytes, max_files=settings.max_repository_files
+        root, max_file_size_bytes=settings.max_file_size_bytes, max_files=settings.max_repository_files,
+        on_progress=lambda count: monitor.emit("running", count, unit="files inspected"),
     )
     file_count = len(discovery.files)
     skipped = dict(Counter(item.reason for item in discovery.skipped))
@@ -222,10 +237,64 @@ def _execute(
         "completed", file_count, discovery.total_seen, "files accepted", f"Skipped: {skipped}" if skipped else None
     )
 
+    if batch_size:
+        stats.update(_batched_lexical_graph(session, set_stage, repo_id, rev_id, discovery.files, settings, monitor))
+    else:
+        stats.update(_in_memory_graph(session, set_stage, repo_id, rev_id, discovery.files, settings, monitor))
+
+    set_stage(AnalysisStage.STATIC_ANALYSIS)
+    from packages.static_analysis import analyze_revision
+
+    graph = load_revision_graph(session, rev_id) if not batch_size else None
+    analysis = analyze_revision(session, repo_id, rev_id, graph=graph, batch_files=batch_size)
+    stats.update(analysis)
+    monitor.emit("completed", file_count, file_count, "files analyzed", f"{analysis['findings']} static findings.")
+
+    set_stage(AnalysisStage.INDEXING)
+    if settings.embeddings_enabled:
+        indexing = _index_revision(session, repo_id, rev_id, graph, settings, monitor, file_count)
+        stats.update(indexing)
+        monitor.emit("completed", detail=f"{indexing['chunks']} chunks indexed.")
+    else:
+        stats.update({"chunks": 0, "embeddings": 0})
+        monitor.emit("skipped", detail="Embeddings disabled; no chunks or embeddings indexed.")
+    del graph
+
+    set_stage(AnalysisStage.GIT_HISTORY)
+    if settings.git_history_enabled:
+        from packages.git_intelligence import index_history
+
+        history = index_history(session, repo_id, root, max_commits=settings.git_max_commits)
+        stats.update(history)
+        if history["git_available"]:
+            monitor.emit(
+                "completed",
+                detail=f"{history['git_commits_indexed']} new commits indexed (limit: {settings.git_max_commits}).",
+            )
+        else:
+            monitor.emit("skipped", detail="No readable Git history; no commits indexed.")
+    else:
+        monitor.emit("skipped", detail="Git history disabled; no commits indexed.")
+
+    set_stage(AnalysisStage.PUBLISHING)
+    return stats
+
+
+def _in_memory_graph(
+    session: Session,
+    set_stage: Callable[[AnalysisStage], None],
+    repo_id: uuid.UUID,
+    rev_id: uuid.UUID,
+    files: list[DiscoveredFile],
+    settings: Settings,
+    monitor: ScanMonitor,
+) -> dict[str, object]:
+    stats: dict[str, object] = {}
+    file_count = len(files)
     set_stage(AnalysisStage.PARSING)
     parsed: list[tuple[DiscoveredFile, ParsedFile, str]] = []
     monitor.emit("running", 0, file_count, "files parsed")
-    for count, f in enumerate(discovery.files, 1):
+    for count, f in enumerate(files, 1):
         source = read_source(f)
         parsed.append((f, _parse(f, source), source))
         monitor.emit("running", count, file_count, "files parsed")
@@ -235,14 +304,7 @@ def _execute(
 
     file_rows = _persist_files(session, repo_id, rev_id, parsed)
     key_to_version = _persist_symbols(session, repo_id, rev_id, parsed, file_rows, settings)
-    for kind, label in (
-        (SymbolKind.CLASS, "classes"),
-        (SymbolKind.INTERFACE, "interfaces"),
-        (SymbolKind.ENUM, "enums"),
-        (SymbolKind.METHOD, "methods"),
-        (SymbolKind.CONSTRUCTOR, "constructors"),
-        (SymbolKind.FIELD, "fields"),
-    ):
+    for kind, label in _SYMBOL_STATS:
         stats[label] = sum(1 for _, p, _ in parsed if p is not None for s in p.symbols if s.kind is kind)
     stats["imports"] = sum(len(p.imports) for _, p, _ in parsed)
     stats["symbols"] = len(key_to_version)
@@ -284,48 +346,106 @@ def _execute(
                  detail=" ".join([coverage, *resolution.warnings]))
 
     set_stage(AnalysisStage.GRAPH)
-    edge_stats = _persist_references_and_edges(session, rev_id, parsed, file_rows, key_to_version, resolution, monitor)
+    resolved_by_file: dict[str, list[ResolvedReference]] = {}
+    for ref in resolution.references:
+        resolved_by_file.setdefault(ref.file_path, []).append(ref)
+    edge_stats = _persist_references_and_edges(
+        session, rev_id, ((p, file_rows[f.path].id, resolved_by_file.get(f.path, ())) for f, p, _ in parsed),
+        {key: row.id for key, row in key_to_version.items()}, resolution.derived_edges,
+        resolution.resolver_name, resolution.resolver_version, monitor, file_count,
+    )
     stats.update(edge_stats)
     monitor.emit("completed", file_count, file_count, "files persisted",
                  f"{edge_stats['references']} references; {edge_stats['edges']} edges")
-    del parsed, file_rows, key_to_version, resolution
-
-    set_stage(AnalysisStage.STATIC_ANALYSIS)
-    from packages.static_analysis import analyze_revision
-
-    graph = load_revision_graph(session, rev_id)
-    analysis = analyze_revision(session, repo_id, rev_id, graph=graph)
-    stats.update(analysis)
-    monitor.emit("completed", file_count, file_count, "files analyzed", f"{analysis['findings']} static findings.")
-
-    set_stage(AnalysisStage.INDEXING)
-    if settings.embeddings_enabled:
-        indexing = _index_revision(session, repo_id, graph, settings)
-        stats.update(indexing)
-        monitor.emit("completed", detail=f"{indexing['chunks']} chunks indexed.")
-    else:
-        stats.update({"chunks": 0, "embeddings": 0})
-        monitor.emit("skipped", detail="Embeddings disabled; no chunks or embeddings indexed.")
-    del graph
-
-    set_stage(AnalysisStage.GIT_HISTORY)
-    if settings.git_history_enabled:
-        from packages.git_intelligence import index_history
-
-        history = index_history(session, repo_id, root, max_commits=settings.git_max_commits)
-        stats.update(history)
-        if history["git_available"]:
-            monitor.emit(
-                "completed",
-                detail=f"{history['git_commits_indexed']} new commits indexed (limit: {settings.git_max_commits}).",
-            )
-        else:
-            monitor.emit("skipped", detail="No readable Git history; no commits indexed.")
-    else:
-        monitor.emit("skipped", detail="Git history disabled; no commits indexed.")
-
-    set_stage(AnalysisStage.PUBLISHING)
     return stats
+
+
+def _batched_lexical_graph(
+    session: Session,
+    set_stage: Callable[[AnalysisStage], None],
+    repo_id: uuid.UUID,
+    rev_id: uuid.UUID,
+    files: list[DiscoveredFile],
+    settings: Settings,
+    monitor: ScanMonitor,
+) -> dict[str, object]:
+    resolver = JavaResolver()
+    versions: dict[SymbolKey, uuid.UUID] = {}
+    statuses: Counter[ParseStatus] = Counter()
+    kinds: Counter[SymbolKind] = Counter()
+    resolution: Counter[str] = Counter()
+    imports = 0
+    total = len(files)
+    set_stage(AnalysisStage.PARSING)
+    monitor.emit("running", 0, total, "files parsed")
+
+    with TemporaryFile(mode="w+", encoding="utf-8") as spool:
+        def parse_batches() -> Iterator[ParsedFile]:
+            nonlocal imports
+            allocated_keys: set[str] = set()
+            processed = 0
+            for batch in batched(files, settings.lexical_scan_batch_files):
+                parsed: list[tuple[DiscoveredFile, ParsedFile, str]] = []
+                for f in batch:
+                    source = read_source(f, verify_hash=True)
+                    parsed.append((f, _parse(f, source), source))
+                rows = _persist_files(session, repo_id, rev_id, parsed)
+                batch_versions = _persist_symbols(session, repo_id, rev_id, parsed, rows, settings, allocated_keys)
+                versions.update((key, row.id) for key, row in batch_versions.items())
+                for f, p, _ in parsed:
+                    spool.write(f"{rows[f.path].id}\t{p.model_dump_json(exclude_defaults=True)}\n")
+                    statuses[p.parse_status] += 1
+                    kinds.update(symbol.kind for symbol in p.symbols)
+                    imports += len(p.imports)
+                    yield p
+                del parsed, rows, batch_versions
+                processed += len(batch)
+                monitor.emit("running", processed, total, "files parsed")
+            monitor.emit(
+                "completed", total, total, "files processed",
+                f"Clean: {statuses[ParseStatus.SUCCESS]}; partial: {statuses[ParseStatus.PARTIAL]}; "
+                f"failed: {statuses[ParseStatus.FAILED]}",
+            )
+            set_stage(AnalysisStage.RESOLVING)
+
+        prepared = resolver.prepare(parse_batches())
+        monitor.emit("completed", total, total, "files indexed",
+                     "Lexical only; repository-wide declarations linked. Calls are resolved during graph persistence.")
+        set_stage(AnalysisStage.GRAPH)
+        spool.seek(0)
+
+        def resolved_files() -> Iterator[tuple[ParsedFile, uuid.UUID, Iterable[ResolvedReference]]]:
+            for line in spool:
+                file_id, payload = line.split("\t", 1)
+                parsed = ParsedFile.model_validate_json(payload)
+                refs = list(prepared.references(parsed))
+                resolution.update(ref.status.value for ref in refs)
+                yield parsed, uuid.UUID(file_id), refs
+
+        stats = _persist_references_and_edges(
+            session, rev_id, resolved_files(), versions, prepared.overrides(),
+            resolver.name, resolver.version, monitor, total,
+        )
+    monitor.emit("completed", total, total, "files persisted",
+                 f"{stats['references']} references; {stats['edges']} edges")
+    return {
+        **stats,
+        "files_parsed": statuses[ParseStatus.SUCCESS],
+        "files_partial": statuses[ParseStatus.PARTIAL],
+        "files_failed": statuses[ParseStatus.FAILED],
+        **{label: kinds[kind] for kind, label in _SYMBOL_STATS},
+        "symbols": len(versions),
+        "imports": imports,
+        "resolution": dict(resolution),
+        "resolver_name": resolver.name,
+        "resolver_version": resolver.version,
+        "resolver_warnings": [],
+        "resolver_coverage": {
+            "mode": "lexical", "call_sites": stats["call_sites"],
+            "semantic_calls_reported": 0, "semantic_calls_applied": 0,
+        },
+        "lexical_scan_batch_files": settings.lexical_scan_batch_files,
+    }
 
 
 def _diff_against_previous(
@@ -352,18 +472,32 @@ def _diff_against_previous(
 
 
 def _index_revision(
-    session: Session, repo_id: uuid.UUID, graph: RevisionGraph, settings: Settings
+    session: Session,
+    repo_id: uuid.UUID,
+    rev_id: uuid.UUID,
+    graph: RevisionGraph | None,
+    settings: Settings,
+    monitor: ScanMonitor,
+    total_files: int,
 ) -> dict[str, object]:
-    from packages.chunking import build_chunks, persist_chunks
+    from packages.chunking import build_chunks, chunk_batches, persist_chunks
     from packages.embeddings import build_embedding_provider, embed_chunks
 
-    rev_id = graph.revision_id
-    versions = list(SymbolStore(session).list_versions(rev_id))
-    chunks = build_chunks(versions, graph)
-    rows = persist_chunks(session, repo_id, rev_id, chunks)
     provider = build_embedding_provider(settings)
-    result = embed_chunks(session, provider, repo_id, rev_id, rows, batch_size=settings.embedding_batch_size)
-    return {"chunks": len(rows), "embedding_model": provider.model_name, **result}
+    if graph is not None:
+        versions = list(SymbolStore(session).list_versions(rev_id))
+        batches = iter(((total_files, build_chunks(versions, graph)),))
+    else:
+        batches = chunk_batches(session, rev_id, settings.lexical_scan_batch_files)
+    totals = Counter(chunks=0, embeddings=0, embeddings_computed=0, embeddings_reused=0)
+    processed = 0
+    for file_count, chunks in batches:
+        rows = persist_chunks(session, repo_id, rev_id, chunks)
+        totals["chunks"] += len(rows)
+        totals.update(embed_chunks(session, provider, repo_id, rev_id, rows, batch_size=settings.embedding_batch_size))
+        processed += file_count
+        monitor.emit("running", processed, total_files, "files indexed")
+    return {**totals, "embedding_model": provider.model_name}
 
 
 def _parse(f: DiscoveredFile, source: str) -> ParsedFile:
@@ -413,17 +547,21 @@ def _persist_symbols(
     parsed: list[tuple[DiscoveredFile, ParsedFile, str]],
     file_rows: dict[str, FileRow],
     settings: Settings,
+    allocated_keys: set[str] | None = None,
 ) -> dict[SymbolKey, SymbolVersionRow]:
+    if allocated_keys is None:
+        allocated_keys = set()
     wanted: dict[str, SymbolKind] = {}
     key_to_stable: dict[SymbolKey, str] = {}
     for f, p, _ in parsed:
         for sym in p.symbols:
             stable = f"{p.language.value}:{sym.kind.value}:{sym.qualified_name}"
             n = 2
-            while stable in wanted:  # duplicate FQN within one revision (e.g. erased overloads)
+            while stable in allocated_keys:  # duplicate FQN within one revision (e.g. erased overloads)
                 stable = f"{p.language.value}:{sym.kind.value}:{sym.qualified_name}#{n}"
                 n += 1
             wanted[stable] = sym.kind
+            allocated_keys.add(stable)
             key_to_stable[(f.path, sym.local_id)] = stable
 
     language = next((p.language.value for _, p, _ in parsed), Language.JAVA.value)
@@ -477,19 +615,21 @@ def _persist_symbols(
 def _persist_references_and_edges(
     session: Session,
     rev_id: uuid.UUID,
-    parsed: list[tuple[DiscoveredFile, ParsedFile, str]],
-    file_rows: dict[str, FileRow],
-    versions: dict[SymbolKey, SymbolVersionRow],
-    resolution: ResolutionOutput,
+    files: Iterable[tuple[ParsedFile, uuid.UUID, Iterable[ResolvedReference]]],
+    versions: dict[SymbolKey, uuid.UUID],
+    derived_edges: Iterable[DerivedEdge],
+    resolver_name: str,
+    resolver_version: str,
     monitor: ScanMonitor,
+    total_files: int,
 ) -> dict[str, object]:
-    resolved_by_key = {(r.file_path, r.reference_index): r for r in resolution.references}
     ref_rows: list[dict[str, object]] = []
     edge_rows: list[dict[str, object]] = []
     references = ReferenceStore(session)
     edges = EdgeStore(session)
     by_type: Counter[str] = Counter()
-    seen_structural_edges: set[tuple[uuid.UUID, uuid.UUID, EdgeType]] = set()
+    seen_derived_edges: set[tuple[uuid.UUID, uuid.UUID, EdgeType]] = set()
+    reference_count = 0
     call_stats = {
         "call_sites": 0,
         "resolved_calls": 0,
@@ -515,11 +655,11 @@ def _persist_references_and_edges(
         ref_id: uuid.UUID | None,
         meta: dict | None,
     ) -> None:
-        if ref_id is None:
+        if ref_id is None and edge_type != EdgeType.CONTAINS:
             sig = (src, dst, edge_type)
-            if sig in seen_structural_edges:
+            if sig in seen_derived_edges:
                 return
-            seen_structural_edges.add(sig)
+            seen_derived_edges.add(sig)
         edge_rows.append(
             {
                 "revision_id": rev_id,
@@ -536,31 +676,33 @@ def _persist_references_and_edges(
         if len(edge_rows) >= _GRAPH_BATCH_SIZE:
             flush_batch()
 
-    # CONTAINS from declaration structure.
-    for sv in versions.values():
-        if sv.parent_symbol_version_id is not None:
-            add_edge(sv.parent_symbol_version_id, sv.id, EdgeType.CONTAINS, ResolutionStatus.RESOLVED, 1.0, None, None)
-
-    monitor.emit("running", 0, len(parsed), "files prepared for persistence")
-    for count, (f, p, _) in enumerate(parsed, 1):
-        file_row = file_rows[f.path]
-        top_level = dict.fromkeys(versions[(f.path, s.local_id)].id for s in p.symbols if s.parent_local_id is None)
+    monitor.emit("running", 0, total_files, "files prepared for persistence")
+    for count, (p, file_id, resolved) in enumerate(files, 1):
+        by_index = {r.reference_index: r for r in resolved}
+        reference_count += len(p.references)
+        top_level: dict[uuid.UUID, None] = {}
+        for symbol in p.symbols:
+            symbol_id = versions[(p.path, symbol.local_id)]
+            if symbol.parent_local_id is None:
+                top_level[symbol_id] = None
+            elif (parent := versions.get((p.path, symbol.parent_local_id))) is not None:
+                add_edge(parent, symbol_id, EdgeType.CONTAINS, ResolutionStatus.RESOLVED, 1.0, None, None)
         for i, ref in enumerate(p.references):
-            res = resolved_by_key.get((f.path, i))
+            res = by_index.get(i)
             status = res.status if res else ResolutionStatus.NOT_ATTEMPTED
-            source_sv = versions.get((f.path, ref.source_local_id)) if ref.source_local_id else None
+            source_sv = versions.get((p.path, ref.source_local_id)) if ref.source_local_id else None
             target_sv = versions.get(res.target) if (res and res.target) else None
             evidence = dict(res.evidence) if res else {}
             if res and res.candidates:
-                evidence["candidates"] = [str(versions[c].id) for c in res.candidates if c in versions]
+                evidence["candidates"] = [str(versions[c]) for c in res.candidates if c in versions]
             ref_id = uuid.uuid4()
             ref_rows.append(
                 {
                     "id": ref_id,
                     "revision_id": rev_id,
-                    "file_id": file_row.id,
-                    "source_symbol_version_id": source_sv.id if source_sv else None,
-                    "target_symbol_version_id": target_sv.id if target_sv else None,
+                    "file_id": file_id,
+                    "source_symbol_version_id": source_sv,
+                    "target_symbol_version_id": target_sv,
                     "reference_kind": ref.reference_kind.value,
                     "text": ref.text[:4000],
                     "resolution_status": status.value,
@@ -569,8 +711,8 @@ def _persist_references_and_edges(
                     "end_line": ref.location.end_line,
                     "start_column": ref.location.start_column,
                     "end_column": ref.location.end_column,
-                    "resolver_name": resolution.resolver_name if res else None,
-                    "resolver_version": resolution.resolver_version if res else None,
+                    "resolver_name": resolver_name if res else None,
+                    "resolver_version": resolver_version if res else None,
                     "evidence": {**evidence, "member": ref.member_name, "receiver": ref.receiver_text},
                 }
             )
@@ -585,22 +727,22 @@ def _persist_references_and_edges(
             ):
                 if res.edge_type is EdgeType.IMPORTS:
                     for symbol_id in top_level:
-                        add_edge(symbol_id, target_sv.id, EdgeType.IMPORTS, status, res.confidence, ref_id, None)
+                        add_edge(symbol_id, target_sv, EdgeType.IMPORTS, status, res.confidence, ref_id, None)
                 elif source_sv is not None:
-                    add_edge(source_sv.id, target_sv.id, res.edge_type, status, res.confidence, ref_id, None)
+                    add_edge(source_sv, target_sv, res.edge_type, status, res.confidence, ref_id, None)
             if len(ref_rows) >= _GRAPH_BATCH_SIZE:
                 flush_batch()
-        monitor.emit("running", count, len(parsed), "files prepared for persistence")
+        monitor.emit("running", count, total_files, "files prepared for persistence")
 
-    for d in resolution.derived_edges:
+    for d in derived_edges:
         src, dst = versions.get(d.source), versions.get(d.target)
         if src is not None and dst is not None:
-            add_edge(src.id, dst.id, d.edge_type, ResolutionStatus.RESOLVED, d.confidence, None, dict(d.evidence))
+            add_edge(src, dst, d.edge_type, ResolutionStatus.RESOLVED, d.confidence, None, dict(d.evidence))
 
     flush_batch()
     return {
         **call_stats,
-        "references": sum(len(p.references) for _, p, _ in parsed),
+        "references": reference_count,
         "edges": by_type.total(),
         "edges_by_type": dict(by_type),
     }

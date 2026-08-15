@@ -7,6 +7,8 @@ External analyzers (PMD, SpotBugs) require a JVM and build metadata; they plug i
 from __future__ import annotations
 
 import uuid
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import tree_sitter_java
@@ -17,10 +19,11 @@ from tree_sitter import Node, Parser
 
 from packages.core.enums import SymbolKind
 from packages.graph.builder import RevisionGraph
-from packages.graph.loader import load_revision_graph
+from packages.graph.loader import load_revision_graph, load_type_dependencies
 from packages.graph.metrics import dependency_cycles
 from packages.storage.models.analysis import FindingRow
 from packages.storage.models.core import FileRow, SymbolVersionRow
+from packages.storage.repositories.core import FileStore
 
 TOOL_NAME = "codegraph-java-rules"
 TOOL_VERSION = "1"
@@ -44,7 +47,7 @@ _DECISION_NODES = {
     "switch_label",
     "conditional_expression",
 }
-_BOOL_OPS = {"&&", "||"}
+_BOOL_OPS = {b"&&", b"||"}
 
 
 @dataclass
@@ -88,18 +91,18 @@ def cyclomatic_complexity(method_source: str) -> tuple[int, list[tuple[int, int]
                 complexity += 1
         elif node.type == "binary_expression":
             op = node.child_by_field_name("operator")
-            if op is not None and op.text.decode() in _BOOL_OPS:
+            if op is not None and op.text in _BOOL_OPS:
                 complexity += 1
         if node.type == "catch_clause":
             body = node.child_by_field_name("body")
             if body is not None and not body.named_children:
                 empty_catches.append((node.start_point[0], node.end_point[0]))
-        stack.extend(node.children)
+        stack.extend(node.named_children)
     return complexity, empty_catches
 
 
 def analyze_symbols(
-    versions: list[SymbolVersionRow],
+    versions: Sequence[SymbolVersionRow],
     file_paths: dict[uuid.UUID, str],
     fan_out_by_type: dict[uuid.UUID, int],
     cycle_members: set[uuid.UUID],
@@ -220,7 +223,7 @@ def analyze_symbols(
     return findings
 
 
-def analyze_files(files: list[FileRow]) -> list[Finding]:
+def analyze_files(files: Sequence[FileRow]) -> list[Finding]:
     findings: list[Finding] = []
     for f in files:
         if f.parse_status in {"PARTIAL", "FAILED"}:
@@ -245,17 +248,34 @@ def analyze_files(files: list[FileRow]) -> list[Finding]:
 
 
 def analyze_revision(
-    session: Session, repository_id: uuid.UUID, revision_id: uuid.UUID, *, graph: RevisionGraph | None = None
+    session: Session, repository_id: uuid.UUID, revision_id: uuid.UUID, *,
+    graph: RevisionGraph | None = None, batch_files: int = 0,
 ) -> dict[str, object]:
-    versions = list(session.scalars(select(SymbolVersionRow).where(SymbolVersionRow.revision_id == revision_id)).all())
-    files = list(session.scalars(select(FileRow).where(FileRow.revision_id == revision_id)).all())
-    file_paths = {f.id: f.path for f in files}
-    if graph is None:
-        graph = load_revision_graph(session, revision_id)
-    types = graph.type_level_graph()
+    if batch_files:
+        types = load_type_dependencies(session, revision_id)
+        batches = FileStore(session).with_symbols_in_batches(revision_id, batch_files)
+    else:
+        types = (graph if graph is not None else load_revision_graph(session, revision_id)).type_level_graph()
+        versions = session.scalars(select(SymbolVersionRow).where(SymbolVersionRow.revision_id == revision_id)).all()
+        files = FileStore(session).list(revision_id)
+        batches = iter(((files, versions),))
     fan_out = {node: types.out_degree(node) for node in types}
     cycle_members = {node for cycle in dependency_cycles(types) for node in cycle}
-    findings = analyze_symbols(versions, file_paths, fan_out, cycle_members) + analyze_files(files)
+    by_rule: Counter[str] = Counter()
+    for files, versions in batches:
+        file_paths = {f.id: f.path for f in files}
+        findings = analyze_symbols(versions, file_paths, fan_out, cycle_members) + analyze_files(files)
+        _persist_findings(session, repository_id, revision_id, findings)
+        by_rule.update(f.rule_id for f in findings)
+    return {
+        "findings": by_rule.total(), "findings_by_rule": dict(by_rule),
+        "static_analysis_tool": f"{TOOL_NAME}@{TOOL_VERSION}",
+    }
+
+
+def _persist_findings(
+    session: Session, repository_id: uuid.UUID, revision_id: uuid.UUID, findings: list[Finding]
+) -> None:
     rows = [
         FindingRow(
             repository_id=repository_id,
@@ -280,7 +300,3 @@ def analyze_revision(
     ]
     session.add_all(rows)
     session.flush()
-    by_rule: dict[str, int] = {}
-    for f in findings:
-        by_rule[f.rule_id] = by_rule.get(f.rule_id, 0) + 1
-    return {"findings": len(rows), "findings_by_rule": by_rule, "static_analysis_tool": f"{TOOL_NAME}@{TOOL_VERSION}"}

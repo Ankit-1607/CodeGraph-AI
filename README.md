@@ -213,15 +213,38 @@ dedicated local PostgreSQL database upgraded with `uv run alembic upgrade head`,
 
 ```powershell
 $env:JAVA_RESOLVER_MODE = "lexical"
+$env:LEXICAL_SCAN_BATCH_FILES = "128"
 $env:EMBEDDING_PROVIDER = "hashing"
 $env:MAX_REPOSITORY_FILES = "150000"  # adjust to cover the checkout
 uv run python -m scripts.scan_local_repo 'C:\path\to\checkout'
 ```
 
-The CLI prints stage, elapsed time, and counts to stderr. Check the discovery skip reasons and
+The CLI prints stage, elapsed time, and counts to stderr. Discovery reports files inspected,
+including skipped files, without a separate pass to count the checkout. Check the discovery skip reasons and
 semantic resolver coverage before interpreting a successful scan as full coverage.
 Programmatic callers can subscribe to structured events with `scan_local_repository(...,
 on_progress=callback)`; the publishing completion event is sent after the transaction commits.
+
+`LEXICAL_SCAN_BATCH_FILES` is opt-in (`0` uses the original path; set `1` to `500` to enable
+batching). It requires `JAVA_RESOLVER_MODE=lexical`; `auto` and `javaparser` are not silently
+downgraded. The scanner parses and persists each file batch, spools parsed records to a
+temporary file, and resolves references against one repository-wide declaration index.
+With PostgreSQL and psycopg, symbol and graph batches use transactional `COPY`.
+Static analysis builds only the type-level graph it needs; chunking and embeddings also run
+in batches. The declaration index and type graph still grow with the repository, so this is
+not a fixed RAM limit. Allow temporary disk space and keep the checkout unchanged during the
+scan. The new revision is not published unless every stage succeeds.
+
+Graph query endpoints still use the existing in-memory graph loader; ingestion batching
+does not reduce their memory use.
+
+During indexing, batched scans report files processed after each completed batch. Chunk
+dependencies are fetched by source symbol, using bounded PostgreSQL index probes rather
+than repeatedly joining the entire revision. Cross-file dependency names are still included.
+
+Run `uv run pytest tests\integration\test_batched_lexical_scan.py` to compare a one-file
+batch scan with the original path, including reference locations, overloaded and inherited
+calls, findings, and chunk contents.
 
 ## Repository layout
 

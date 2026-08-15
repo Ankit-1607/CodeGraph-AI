@@ -26,6 +26,7 @@ def _isolated_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("APP_ENV", "test")
     monkeypatch.setenv("LLM_ENABLED", "false")
     monkeypatch.setenv("JAVA_RESOLVER_MODE", "lexical")
+    monkeypatch.setenv("LEXICAL_SCAN_BATCH_FILES", "0")
     monkeypatch.setenv("DATABASE_URL", "sqlite+pysqlite:///:memory:")
     monkeypatch.delenv("LLM_API_KEY", raising=False)
     get_settings.cache_clear()

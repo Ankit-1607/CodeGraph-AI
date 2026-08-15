@@ -6,7 +6,7 @@ import os
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from packages.core.enums import AnalysisRunStatus, AnalysisStage, EdgeType, ResolutionStatus, RevisionState
@@ -14,6 +14,8 @@ from packages.graph.loader import load_revision_graph
 from packages.ingestion.pipeline import scan_local_repository
 from packages.storage.database import make_engine, make_session_factory
 from packages.storage.models import Base
+from packages.storage.models.analysis import CodeChunkRow
+from packages.storage.models.core import SymbolVersionRow
 from packages.storage.repositories.core import AnalysisRunStore, EdgeStore, ReferenceStore, RevisionStore
 from tests.conftest import FIXTURE_REPO
 
@@ -55,12 +57,18 @@ def test_scan_above_postgres_bind_limit(postgres_factory, test_settings, tmp_pat
             f"package example;\nclass Caller{i} {{\n{body}  void missing() {{ absent(); }}\n}}\n", encoding="utf-8"
         )
 
-    summary = scan_local_repository(tmp_path, session_factory=postgres_factory, settings=test_settings)
+    settings = test_settings.model_copy(update={"lexical_scan_batch_files": 32})
+    progress = []
+    summary = scan_local_repository(
+        tmp_path, session_factory=postgres_factory, settings=settings, on_progress=progress.append
+    )
     assert summary.status is AnalysisRunStatus.SUCCEEDED, (summary.error or "")[:300]
     resolved = file_count * methods * calls_per_method
     assert summary.stats["resolved_calls"] == resolved > 65_535
     assert summary.stats["unresolved_calls"] == file_count
     assert summary.stats["chunks"] > 0
+    indexed = [e for e in progress if e.stage == AnalysisStage.INDEXING and e.state == "running"]
+    assert indexed[-1].processed == indexed[-1].total == file_count + 1
     with postgres_factory() as session:
         active = RevisionStore(session).get_active(summary.repository_id)
         assert active is not None and active.id == summary.revision_id and active.state == RevisionState.ACTIVE
@@ -78,6 +86,12 @@ def test_scan_above_postgres_bind_limit(postgres_factory, test_settings, tmp_pat
             and graph.node(edge.target_symbol_version_id).qualified_name == "example.Target.hit()"
             for edge in first_method
         )
+        chunk = session.scalar(
+            select(CodeChunkRow.content)
+            .join(SymbolVersionRow, SymbolVersionRow.id == CodeChunkRow.symbol_version_id)
+            .where(CodeChunkRow.revision_id == active.id, SymbolVersionRow.qualified_name == "example.Caller0.method0()")
+        )
+        assert chunk is not None and "Dependencies: example.Target.hit()\n" in chunk
 
 
 @pytest.mark.integration
