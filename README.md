@@ -61,10 +61,29 @@ uv run python scripts/scan_local_repo.py ./path/to/java-project
 uv run uvicorn apps.api.main:app --reload
 ```
 
+- `http://127.0.0.1:8000/` → repository explorer
 - `GET http://127.0.0.1:8000/health` → `{"status":"ok"}`
-- `http://127.0.0.1:8000/docs` → OpenAPI UI
+- `http://127.0.0.1:8000/docs` → OpenAPI UI for API development
 
 If `uv` is not on your `PATH`, use `python -m uv <command>`.
+
+### Explore the bundled Java fixture
+
+With the database migrated, run `uv run python -m scripts.scan_local_repo ./tests/fixtures/fixture-java-project`,
+start Uvicorn bound to `127.0.0.1`, and open the explorer. Choose **fixture-java-project** and
+search for `processPayment`. Open **PaymentService.processPayment(Order)**, not the overload
+with `String`, then select **OrderService.processOrder** under **Callers**. **Callees** lists
+outgoing resolved calls; **Impact** lists known code that could be affected by a change.
+
+Switch to **Feature description** and try `process an order payment` for ranked retrieval.
+There is no LLM requirement. Keep `LLM_ENABLED=false` and `EMBEDDING_PROVIDER=hashing` for
+offline use. Source shown in the explorer comes from the stored snapshot, not arbitrary
+filesystem paths. The explorer displays the latest reported scan status and keeps the last
+published snapshot available during a rescan; it does not show a live percentage.
+
+The browser explorer is for local loopback use with `API_KEYS` unset and does not bypass
+existing API authentication. Do not expose this configuration on a shared network; shared
+deployments need repository-scoped authorization.
 
 ### Ask the first question
 

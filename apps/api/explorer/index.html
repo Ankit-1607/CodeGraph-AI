@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CodeGraph AI | Repository explorer</title>
+  <link rel="stylesheet" href="/explorer-assets/styles.css">
+  <script type="module" src="/explorer-assets/explorer.js"></script>
+</head>
+<body>
+  <header><h1>CodeGraph AI</h1><p>Java repository explorer</p></header>
+  <main>
+    <section class="surface" aria-labelledby="repository-title">
+      <h2 id="repository-title">Repository</h2>
+      <div class="controls">
+        <label for="repository">Scanned repository</label>
+        <select id="repository" disabled></select>
+        <button id="refresh" type="button">Refresh</button>
+      </div>
+      <p id="repository-status" role="status">Loading repositories...</p>
+      <p id="snapshot"></p>
+      <p id="scan-status" role="status"></p>
+      <div id="setup" hidden>
+        <p>Scan a Java checkout from this project's terminal, then refresh here. For a quick start:</p>
+        <pre>uv run python -m scripts.scan_local_repo ./tests/fixtures/fixture-java-project</pre>
+      </div>
+    </section>
+
+    <div class="workspace">
+      <section class="surface" aria-labelledby="search-title">
+        <h2 id="search-title">Find code</h2>
+        <form id="search">
+          <fieldset id="search-controls" disabled>
+            <label for="mode">Search by</label>
+            <select id="mode">
+              <option value="name">Class or method name</option>
+              <option value="phrase">Feature description</option>
+            </select>
+            <label for="query">Search query</label>
+            <input id="query" name="query" type="search" placeholder="e.g. processPayment" maxlength="256" required>
+            <button type="submit">Search</button>
+          </fieldset>
+        </form>
+        <p id="search-status" role="status">Select a repository with an active snapshot.</p>
+        <ul id="results" class="items"></ul>
+        <button id="more" type="button" hidden>Show more</button>
+      </section>
+
+      <section class="surface" aria-labelledby="symbol-title">
+        <h2 id="symbol-title" tabindex="-1">Symbol details</h2>
+        <p id="symbol-status" role="status">Select a search result to explore it.</p>
+        <div id="details" hidden>
+          <p id="kind" class="tag"></p>
+          <p id="qualified" class="symbol-name"></p>
+          <dl>
+            <dt>Signature</dt><dd id="signature"></dd>
+            <dt>Location</dt><dd id="location"></dd>
+          </dl>
+          <details open>
+            <summary>Stored source</summary>
+            <p id="source-status" role="status"></p>
+            <pre id="source" hidden></pre>
+          </details>
+          <h3>Relationships</h3>
+          <div id="views" class="controls" role="group" aria-label="Relationship views">
+            <button type="button" data-view="callers" aria-pressed="true">Callers</button>
+            <button type="button" data-view="callees" aria-pressed="false">Callees</button>
+            <button type="button" data-view="impact" aria-pressed="false">Impact</button>
+          </div>
+          <p id="view-description"></p>
+          <p id="coverage"></p>
+          <p id="relationship-status" role="status"></p>
+          <ul id="relationships" class="items"></ul>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
