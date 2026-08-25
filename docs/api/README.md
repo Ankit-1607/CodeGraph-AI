@@ -30,15 +30,18 @@ Responses include `repository_id` and `revision_id` (and `commit_sha` where rele
 
 | Method | Path | Notes |
 |---|---|---|
-| `POST` | `/repositories` | body `{url, branch}` (https only, no credentials) **or** `{local_path}` (requires `ALLOW_LOCAL_REPOSITORY_PATHS=true`). 201. |
-| `GET` | `/repositories` · `/repositories/{id}` | includes `active_revision_id` |
+| `POST` | `/repositories` | `{url, branch}` (HTTPS only, no credentials) **or** `{local_path, folders?}` (requires `ALLOW_LOCAL_REPOSITORY_PATHS=true`). Nonempty repository-relative `folders` create/reuse a separate scoped index. 201. |
+| `POST` | `/repositories/local-folders` | `{local_path, folder?, offset?}` lists one level of eligible child directories in pages, under the same local-path policy. |
+| `GET` | `/repositories` · `/repositories/{id}` | includes `active_revision_id` and `scan_folders` |
 | `GET` | `/repositories/{id}/revisions` | newest first; `state ∈ BUILDING/ACTIVE/FAILED/SUPERSEDED` |
 | `POST` | `/repositories/{id}/scans` | 202 `{analysis_run_id, status: "QUEUED"}`; executed by background task or Celery |
 | `GET` | `/repositories/{id}/analysis-runs` · `/analysis-runs/{run_id}` | `status`, `stage`, sanitized error, `stats` (files, symbols by kind, call resolution counts, edges by type, findings, chunks, embeddings reused, git commits) |
 
 The scan ID returned by `POST` is the one attached to the revision. A claimed scan becomes
 `RUNNING` before source preparation. A second API scan for the same repository is rejected while
-one is queued or running. Stage updates during indexing are committed with the scan, not streamed.
+one is queued or running. Stage updates during indexing are committed with the scan. With the
+in-process background executor, polling the same API process can also return transient `progress`
+with elapsed time, counts, last reported file, and a parsing-stage estimate when available.
 
 ## Symbols (deterministic)
 

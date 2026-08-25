@@ -67,19 +67,47 @@ uv run uvicorn apps.api.main:app --reload
 
 If `uv` is not on your `PATH`, use `python -m uv <command>`.
 
-### Explore the bundled Java fixture
+### Run the local explorer and index from the browser
 
-With the database migrated, run `uv run python -m scripts.scan_local_repo ./tests/fixtures/fixture-java-project`,
-start Uvicorn bound to `127.0.0.1`, and open the explorer. Choose **fixture-java-project** and
-search for `processPayment`. Open **PaymentService.processPayment(Order)**, not the overload
+From the CodeGraph AI checkout in PowerShell, with Python, `uv`, and Docker available:
+
+```powershell
+uv sync
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+# Set DATABASE_URL in .env to your local PostgreSQL connection.
+docker compose up -d postgres             # skip for a native PostgreSQL instance
+uv run alembic upgrade head
+$env:ALLOW_LOCAL_REPOSITORY_PATHS = "true"
+$env:SCAN_EXECUTOR = "background"
+$env:LLM_ENABLED = "false"
+$env:EMBEDDING_PROVIDER = "hashing"
+uv run uvicorn apps.api.main:app --host 127.0.0.1 --port 8000
+```
+
+Leave `API_KEYS` unset and open <http://127.0.0.1:8000/>. Expand **Index a local Java checkout**
+and enter its path on the machine running CodeGraph AI. To try the fixture, get its path with
+`(Resolve-Path .\tests\fixtures\fixture-java-project).Path`. Click **Index entire checkout**, or
+use **Browse folders** and check one or more repository-relative folders (for example,
+`src/main/java/com/example/service` and `src/main/java/com/example/model`). A scoped index has
+its own entry in the repository selector and never replaces the full index. Selected folders
+are analyzed together; calls to excluded source may remain unresolved. The scanner still
+applies its normal file limits and ignore rules.
+
+The Repository section shows the current stage, elapsed time, and, when the scanner reports
+them, file counts and the last reported file. After enough parsing samples it shows a rough
+**parsing-only** ETA; there is no reliable full-scan ETA. Live file and stage details are
+best-effort for a single API process using `SCAN_EXECUTOR=background`; another process or a
+Celery worker will show the persisted scan status instead. A previous successful snapshot
+remains usable while a rescan runs or if it fails.
+
+Once the fixture scan completes, search for `processPayment`. Open **PaymentService.processPayment(Order)**, not the overload
 with `String`, then select **OrderService.processOrder** under **Callers**. **Callees** lists
 outgoing resolved calls; **Impact** lists known code that could be affected by a change.
 
 Switch to **Feature description** and try `process an order payment` for ranked retrieval.
 There is no LLM requirement. Keep `LLM_ENABLED=false` and `EMBEDDING_PROVIDER=hashing` for
 offline use. Source shown in the explorer comes from the stored snapshot, not arbitrary
-filesystem paths. The explorer displays the latest reported scan status and keeps the last
-published snapshot available during a rescan; it does not show a live percentage.
+filesystem paths.
 
 The browser explorer is for local loopback use with `API_KEYS` unset and does not bypass
 existing API authentication. Do not expose this configuration on a shared network; shared

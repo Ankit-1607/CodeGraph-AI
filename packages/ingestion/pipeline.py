@@ -152,6 +152,7 @@ def scan_local_repository(
         run.revision_id = revision.id
         s.commit()
         repo_id, repo_name, run_id, rev_id = repo.id, repo.name, run.id, revision.id
+        folders = tuple((repo.metadata_ or {}).get("scan_folders", ()))
 
     monitor = ScanMonitor(on_progress)
     try:
@@ -165,7 +166,7 @@ def scan_local_repository(
                 if next_stage != AnalysisStage.DISCOVERY:
                     runs.set_stage(run, next_stage)
 
-            stats = _execute(s, set_stage, repo_id, rev_id, root, settings, monitor)
+            stats = _execute(s, set_stage, repo_id, rev_id, root, settings, monitor, folders)
             RevisionStore(s).publish(RevisionStore(s).get(rev_id))
             stats["duration_seconds"] = round(time.perf_counter() - monitor.started, 3)
             stats["stage_seconds"] = {
@@ -203,12 +204,17 @@ def _execute(
     root: Path,
     settings: Settings,
     monitor: ScanMonitor,
+    folders: tuple[str, ...],
 ) -> dict[str, object]:
     set_stage(AnalysisStage.DISCOVERY)
     discovery = discover_files(
-        root, max_file_size_bytes=settings.max_file_size_bytes, max_files=settings.max_repository_files
+        root, max_file_size_bytes=settings.max_file_size_bytes, max_files=settings.max_repository_files,
+        folders=folders,
+        on_file=lambda path, seen: monitor.emit("running", seen, unit="files visited", file_path=path),
     )
     file_count = len(discovery.files)
+    if folders and not file_count:
+        raise IngestionError("no eligible Java files were found in the selected folders")
     skipped = dict(Counter(item.reason for item in discovery.skipped))
     stats: dict[str, object] = {
         "files_discovered": file_count,
@@ -226,9 +232,9 @@ def _execute(
     parsed: list[tuple[DiscoveredFile, ParsedFile, str]] = []
     monitor.emit("running", 0, file_count, "files parsed")
     for count, f in enumerate(discovery.files, 1):
+        monitor.emit("running", count - 1, file_count, "files parsed", file_path=f.path)
         source = read_source(f)
         parsed.append((f, _parse(f, source), source))
-        monitor.emit("running", count, file_count, "files parsed")
     stats["files_parsed"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.SUCCESS)
     stats["files_partial"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.PARTIAL)
     stats["files_failed"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.FAILED)

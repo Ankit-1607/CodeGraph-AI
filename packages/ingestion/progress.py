@@ -23,6 +23,7 @@ class ScanProgress:
     total: int | None = None
     unit: str | None = None
     detail: str | None = None
+    file_path: str | None = None
 
 
 class ScanMonitor:
@@ -44,6 +45,7 @@ class ScanMonitor:
         total: int | None = None,
         unit: str | None = None,
         detail: str | None = None,
+        file_path: str | None = None,
     ) -> None:
         now = perf_counter()
         if state == "running" and processed not in (0, total) and now - self.last_update < 1:
@@ -55,7 +57,8 @@ class ScanMonitor:
         if self.callback is not None:
             try:
                 self.callback(ScanProgress(
-                    self.stage, state, round(now - self.started, 3), stage_seconds, processed, total, unit, detail
+                    self.stage, state, round(now - self.started, 3), stage_seconds, processed, total, unit,
+                    detail, file_path,
                 ))
             except Exception as exc:  # A progress consumer must not change the scan outcome.
                 logger.warning("scan.progress_consumer_failed", extra={"error_type": type(exc).__name__})

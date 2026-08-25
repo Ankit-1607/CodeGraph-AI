@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -49,6 +49,32 @@ def resolve_repository_root(path: str | os.PathLike[str]) -> Path:
     return root
 
 
+def resolve_scope_folder(root: Path, folder: str, extra_ignored: frozenset[str] = frozenset()) -> Path:
+    parts = folder.replace("\\", "/").split("/")
+    if any(
+        part in {"", ".", ".."} or ":" in part or "\0" in part or is_ignored_dir(part, extra_ignored)
+        for part in parts
+    ):
+        raise IngestionError("select only visible, repository-relative folders")
+    path = root
+    for part in parts:
+        path = path / part
+        if path.is_symlink() or path.is_junction() or not path.is_dir():
+            raise IngestionError("a selected folder no longer exists or is a filesystem link")
+    resolved = _assert_inside_root(root, path)
+    relative = resolved.relative_to(root)
+    if not relative.parts or any(is_ignored_dir(part, extra_ignored) for part in relative.parts):
+        raise IngestionError("select only visible, repository-relative folders")
+    return resolved
+
+
+def normalize_scope(
+    root: Path, folders: Sequence[str], extra_ignored: frozenset[str] = frozenset(),
+) -> tuple[str, ...]:
+    paths = {resolve_scope_folder(root, folder, extra_ignored).relative_to(root) for folder in folders}
+    return tuple(sorted(path.as_posix() for path in paths if not any(parent in paths for parent in path.parents)))
+
+
 def discover_files(
     root: Path,
     *,
@@ -56,12 +82,17 @@ def discover_files(
     max_files: int,
     extra_ignored_dirs: frozenset[str] = frozenset(),
     languages: frozenset[Language] = SUPPORTED_LANGUAGES,
+    folders: Sequence[str] = (),
+    on_file: Callable[[str, int], None] | None = None,
 ) -> DiscoveryResult:
     """Walk `root` without following symlinks, keeping only supported, non-binary source files."""
     result = DiscoveryResult(root=root)
-    for abs_path in _walk(root, extra_ignored_dirs):
+    starts = [root / folder for folder in normalize_scope(root, folders, extra_ignored_dirs)] if folders else [root]
+    for abs_path in (path for start in starts for path in _walk(start, extra_ignored_dirs, strict=bool(folders))):
         result.total_seen += 1
         rel = normalize_repo_path(str(abs_path.relative_to(root)))
+        if on_file is not None:
+            on_file(rel, result.total_seen)
         if len(result.files) >= max_files:
             result.skipped.append(SkippedFile(rel, "max_files_exceeded"))
             continue
@@ -107,8 +138,11 @@ def read_source(file: DiscoveredFile) -> str:
     return file.absolute_path.read_bytes().decode("utf-8", errors="replace")
 
 
-def _walk(root: Path, extra_ignored: frozenset[str]) -> Iterator[Path]:
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+def _walk(root: Path, extra_ignored: frozenset[str], *, strict: bool) -> Iterator[Path]:
+    def fail(exc: OSError) -> None:
+        raise IngestionError("could not walk the selected folders; check that they exist and are readable") from exc
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=fail if strict else None):
         dirnames[:] = sorted(
             d for d in dirnames if not is_ignored_dir(d, extra_ignored) and not _is_symlink(dirpath, d)
         )
@@ -120,11 +154,14 @@ def _walk(root: Path, extra_ignored: frozenset[str]) -> Iterator[Path]:
 
 
 def _is_symlink(dirpath: str, name: str) -> bool:
-    return (Path(dirpath) / name).is_symlink()
+    path = Path(dirpath) / name
+    return path.is_symlink() or path.is_junction()
 
 
-def _assert_inside_root(root: Path, candidate: Path) -> None:
+def _assert_inside_root(root: Path, candidate: Path) -> Path:
     try:
-        candidate.resolve(strict=True).relative_to(root)
+        resolved = candidate.resolve(strict=True)
+        resolved.relative_to(root)
     except (ValueError, OSError) as exc:
         raise UnsafePathError(f"path escapes repository root: {candidate}") from exc
+    return resolved

@@ -27,6 +27,7 @@ header p, h1 { margin: 0; }
 main { max-width: 78rem; padding: 1rem; margin: auto; }
 h2 { margin-top: 0; font-size: 1.2rem; }
 .surface { padding: 1rem; border: 1px solid var(--border); border-radius: .75rem; background: var(--surface); min-width: 0; }
+main > .surface + .surface { margin-top: 1rem; }
 .workspace { display: grid; grid-template-columns: minmax(16rem, 1fr) minmax(0, 2fr); gap: 1rem; margin-top: 1rem; }
 .controls { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
 fieldset { display: grid; gap: .45rem; border: 0; padding: 0; margin: 0; min-width: 0; }
@@ -38,6 +39,12 @@ button:is(:hover, [aria-pressed="true"], [aria-current="true"]):not(:disabled) {
 .items { padding: 0; list-style: none; display: grid; gap: .5rem; }
 .items button { text-align: left; width: 100%; overflow-wrap: anywhere; }
 .items small { display: block; color: var(--muted); }
+#index-form { margin-top: .75rem; }
+#index-controls button { justify-self: start; }
+#folder-list { max-height: 20rem; overflow: auto; }
+#folder-list li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+#folder-list button, #selected-folders button { width: auto; }
+#scan-progress, #snapshot { overflow-wrap: anywhere; }
 .tag { color: var(--accent); font-size: .85rem; margin-bottom: 0; }
 .symbol-name { font-weight: 650; overflow-wrap: anywhere; }
 dl { display: grid; grid-template-columns: auto 1fr; gap: .3rem .75rem; }

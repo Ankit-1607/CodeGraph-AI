@@ -20,10 +20,34 @@
       <p id="repository-status" role="status">Loading repositories...</p>
       <p id="snapshot"></p>
       <p id="scan-status" role="status"></p>
+      <p id="scan-progress"></p>
       <div id="setup" hidden>
         <p>Scan a Java checkout from this project's terminal, then refresh here. For a quick start:</p>
         <pre>uv run python -m scripts.scan_local_repo ./tests/fixtures/fixture-java-project</pre>
       </div>
+    </section>
+
+    <section class="surface" aria-labelledby="index-title">
+      <details id="index-panel">
+        <summary id="index-title">Index a local Java checkout</summary>
+        <form id="index-form">
+          <fieldset id="index-controls">
+            <label for="checkout">Path on the CodeGraph AI server</label>
+            <input id="checkout" required maxlength="2048" placeholder="C:\repos\my-java-project">
+            <button id="browse-folders" type="button">Browse folders</button>
+            <p>Select one or more repository-relative folders (including package directories), or leave empty to index the entire checkout. Selected folders are scanned together. References to code outside them may remain unresolved.</p>
+            <div id="folder-browser" hidden>
+              <p id="folder-location"></p>
+              <button id="parent-folder" type="button">Up one folder</button>
+              <ul id="folder-list" class="items"></ul>
+              <button id="more-folders" type="button" hidden>More folders</button>
+            </div>
+            <ul id="selected-folders" class="items"></ul>
+            <button id="start-index" type="submit">Index entire checkout</button>
+          </fieldset>
+        </form>
+        <p id="index-status" role="status"></p>
+      </details>
     </section>
 
     <div class="workspace">

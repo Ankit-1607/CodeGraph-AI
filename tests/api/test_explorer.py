@@ -1,7 +1,16 @@
+from pathlib import Path
+
+import pytest
 from fastapi.testclient import TestClient
 
 from packages.core.config import get_settings
+from packages.core.enums import AnalysisStage
 from packages.ingestion.pipeline import ScanSummary
+from packages.ingestion.progress import ScanProgress
+
+FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "fixture-java-project"
+BASE = "/api/v1/repositories"
+PACKAGES = "src/main/java/com/example"
 
 
 def test_explorer_shell_and_assets_keep_existing_api_auth(client: TestClient, monkeypatch) -> None:
@@ -44,3 +53,109 @@ def test_explorer_fixture_workflow_api_contract(client: TestClient, scanned_fixt
     assert any(item["symbol"]["symbol_id"] == related["symbol_id"] for item in impact["direct"])
     search = client.post(f"{url}/search", json={**revision, "query": "process an order payment", "expand_graph": False})
     assert search.status_code == 200 and search.json()["hits"]
+
+
+def test_local_folder_browser_enforces_policy_and_scope(client: TestClient, monkeypatch) -> None:
+    browse = f"{BASE}/local-folders"
+    monkeypatch.setenv("ALLOW_LOCAL_REPOSITORY_PATHS", "false")
+    get_settings.cache_clear()
+    assert client.post(browse, json={"local_path": str(FIXTURE)}).status_code == 400
+    monkeypatch.setenv("ALLOW_LOCAL_REPOSITORY_PATHS", "true")
+    get_settings.cache_clear()
+    response = client.post(browse, json={"local_path": str(FIXTURE), "folder": PACKAGES})
+    assert response.status_code == 200, response.text
+    assert f"{PACKAGES}/service" in response.json()["folders"]
+    for invalid in ("../", ".git", str(FIXTURE.parent), f"{PACKAGES}/missing"):
+        body = {"local_path": str(FIXTURE), "folder": invalid}
+        assert client.post(browse, json=body).status_code == 400
+        assert client.post(BASE, json={"local_path": str(FIXTURE), "folders": [invalid]}).status_code == 400
+
+
+def test_scoped_scan_keeps_full_index_and_resolves_cross_folder_call(
+    client: TestClient, scanned_fixture: ScanSummary, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALLOW_LOCAL_REPOSITORY_PATHS", "true")
+    get_settings.cache_clear()
+    service, model = f"{PACKAGES}/service", f"{PACKAGES}/model"
+    payload = {"local_path": str(FIXTURE), "folders": [service, model, service]}
+    scoped = client.post(BASE, json=payload)
+    assert scoped.status_code == 201, scoped.text
+    repo = scoped.json()
+    assert repo["scan_folders"] == [model, service]
+    assert repo["repository_id"] != str(scanned_fixture.repository_id)
+    same = client.post(BASE, json={**payload, "folders": [model, service]})
+    assert same.status_code == 201
+    assert same.json()["repository_id"] == repo["repository_id"]
+    assert client.post(BASE, json={"local_path": str(FIXTURE)}).json()["repository_id"] == str(
+        scanned_fixture.repository_id
+    )
+    url = f"{BASE}/{repo['repository_id']}"
+    started = client.post(f"{url}/scans")
+    assert started.status_code == 202, started.text
+    run = client.get(f"{url}/analysis-runs?limit=1").json()[0]
+    assert run["status"] == "SUCCEEDED", run
+    assert client.get(url).json()["active_revision_id"] == run["revision_id"]
+    full = client.get(f"{BASE}/{scanned_fixture.repository_id}").json()
+    assert full["active_revision_id"] == str(scanned_fixture.revision_id)
+    assert not client.get(f"{url}/symbols", params={"q": "OrderController"}).json()["items"]
+    methods = client.get(f"{url}/symbols", params={"q": "processPayment", "kind": "METHOD"}).json()["items"]
+    payment = next(item for item in methods if item["qualified_name"].endswith("processPayment(Order)"))
+    deps = client.get(f"{url}/symbols/{payment['symbol_id']}/dependencies").json()
+    assert any(
+        edge["target"]["qualified_name"].startswith("com.example.model.Order.") and edge["site_start_line"] > 0
+        for edge in deps["callees"]
+    )
+
+
+def test_live_progress_does_not_invent_an_eta(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from apps.api.routes import repositories
+
+    monkeypatch.setenv("ALLOW_LOCAL_REPOSITORY_PATHS", "true")
+    get_settings.cache_clear()
+    repo = client.post(BASE, json={"local_path": str(FIXTURE), "folders": [f"{PACKAGES}/service"]}).json()
+    url = f"{BASE}/{repo['repository_id']}"
+
+    def observe(run_id, *, session_factory, settings, on_progress):
+        from packages.storage.repositories.core import AnalysisRunStore
+
+        with session_factory() as session:
+            AnalysisRunStore(session).claim(run_id)
+            session.commit()
+        run_url = f"/api/v1/analysis-runs/{run_id}"
+        current = f"{PACKAGES}/service/PaymentService.java"
+        on_progress(ScanProgress(AnalysisStage.PARSING, "running", 3, 2, 2, 30, "files parsed", file_path=current))
+        running = client.get(run_url).json()
+        assert running["stage"] == "PARSING"
+        assert running["progress"]["file_path"] == current
+        assert running["progress"]["stage_remaining_seconds"] is None
+        on_progress(ScanProgress(AnalysisStage.PARSING, "running", 9, 8, 10, 30, "files parsed", file_path=current))
+        progress = client.get(run_url).json()["progress"]
+        assert (progress["processed"], progress["total"], progress["stage_remaining_seconds"]) == (10, 30, 16)
+
+    monkeypatch.setattr(repositories, "execute_scan", observe)
+    started = client.post(f"{url}/scans")
+    assert started.status_code == 202, started.text
+    assert client.get(f"/api/v1/analysis-runs/{started.json()['analysis_run_id']}").json()["progress"] is None
+
+
+def test_disappearing_scope_does_not_publish_a_partial_snapshot(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("ALLOW_LOCAL_REPOSITORY_PATHS", "true")
+    get_settings.cache_clear()
+    for folder in ("main", "other"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "Demo.java").write_text(f"package {folder}; class Demo {{}}", encoding="utf-8")
+    response = client.post(BASE, json={"local_path": str(tmp_path), "folders": ["main", "other"]})
+    assert response.status_code == 201, response.text
+    url = f"{BASE}/{response.json()['repository_id']}"
+    assert client.post(f"{url}/scans").status_code == 202
+    active = client.get(url).json()["active_revision_id"]
+    assert active
+    (tmp_path / "other").rename(tmp_path / "moved")
+    assert client.post(f"{url}/scans").status_code == 202
+    run = client.get(f"{url}/analysis-runs?limit=1").json()[0]
+    assert run["status"] == "FAILED"
+    assert run["stage"] == "DISCOVERY"
+    assert "selected folder" in run["error_message"]
+    assert client.get(url).json()["active_revision_id"] == active

@@ -1,24 +1,36 @@
 from __future__ import annotations
 
 import uuid
+from threading import Lock
 
 from fastapi import APIRouter, BackgroundTasks, status
+from sqlalchemy.orm import Session, sessionmaker
 
 from apps.api.dependencies import SessionDep, SettingsDep
 from apps.api.schemas import (
     AnalysisRunOut,
+    CheckoutFolderPage,
+    CheckoutFolders,
     RepositoryCreate,
     RepositoryOut,
     RevisionOut,
+    ScanProgressOut,
     ScanQueued,
 )
-from packages.core.exceptions import NotFoundError
-from packages.ingestion.service import execute_scan, queue_scan, register_repository
+from packages.core.config import Settings
+from packages.core.enums import AnalysisRunStatus, AnalysisStage
+from packages.core.exceptions import IngestionError, NotFoundError
+from packages.ingestion.filters import is_ignored_dir
+from packages.ingestion.progress import ScanProgress
+from packages.ingestion.scanner import resolve_scope_folder
+from packages.ingestion.service import execute_scan, local_checkout_root, queue_scan, register_repository
 from packages.storage.database import get_session_factory
 from packages.storage.models.core import AnalysisRunRow, RepositoryRow, RevisionRow
 from packages.storage.repositories.core import AnalysisRunStore, RepositoryStore, RevisionStore
 
 router = APIRouter(tags=["repositories"])
+_live: dict[uuid.UUID, ScanProgress] = {}
+_live_lock = Lock()
 
 
 def _repo_out(repo: RepositoryRow, active: RevisionRow | None) -> RepositoryOut:
@@ -28,6 +40,7 @@ def _repo_out(repo: RepositoryRow, active: RevisionRow | None) -> RepositoryOut:
         remote_url=repo.remote_url,
         default_branch=repo.default_branch,
         active_revision_id=active.id if active else None,
+        scan_folders=(repo.metadata_ or {}).get("scan_folders", []),
         created_at=repo.created_at,
     )
 
@@ -46,24 +59,56 @@ def _rev_out(rev: RevisionRow) -> RevisionOut:
 
 
 def _run_out(run: AnalysisRunRow) -> AnalysisRunOut:
+    with _live_lock:
+        event = _live.get(run.id) if run.status == AnalysisRunStatus.RUNNING else None
+    progress = None
+    if event:
+        remaining = None
+        if (
+            event.stage == AnalysisStage.PARSING and event.stage_seconds >= 3
+            and event.processed and event.processed >= 5 and event.total and event.total > event.processed
+        ):
+            remaining = event.stage_seconds * (event.total - event.processed) / event.processed
+        progress = ScanProgressOut(
+            elapsed_seconds=event.elapsed_seconds, processed=event.processed, total=event.total,
+            unit=event.unit, file_path=event.file_path, detail=event.detail, stage_remaining_seconds=remaining,
+        )
     return AnalysisRunOut(
         analysis_run_id=run.id,
         repository_id=run.repository_id,
         revision_id=run.revision_id,
         status=run.status,
-        stage=run.stage,
+        stage=event.stage if event else run.stage,
         started_at=run.started_at,
         completed_at=run.completed_at,
         error_code=run.error_code,
         error_message=run.error_message,
         stats=run.stats,
+        progress=progress,
     )
+
+
+@router.post("/repositories/local-folders", response_model=CheckoutFolderPage)
+def browse_checkout_folders(body: CheckoutFolders, settings: SettingsDep) -> CheckoutFolderPage:
+    root = local_checkout_root(settings, body.local_path)
+    parent = resolve_scope_folder(root, body.folder) if body.folder else root
+    try:
+        folders = sorted(
+            child.relative_to(root).as_posix() for child in parent.iterdir()
+            if not is_ignored_dir(child.name) and not child.is_symlink() and not child.is_junction()
+            and child.is_dir()
+        )
+    except OSError as exc:
+        raise IngestionError("could not list the checkout folder; check its permissions and retry") from exc
+    end = body.offset + 100
+    return CheckoutFolderPage(folders=folders[body.offset:end], next_offset=end if end < len(folders) else None)
 
 
 @router.post("/repositories", response_model=RepositoryOut, status_code=status.HTTP_201_CREATED)
 def create_repository(body: RepositoryCreate, session: SessionDep, settings: SettingsDep) -> RepositoryOut:
     repo = register_repository(
-        session, settings, name=body.name, url=body.url, branch=body.branch, local_path=body.local_path
+        session, settings, name=body.name, url=body.url, branch=body.branch, local_path=body.local_path,
+        folders=tuple(body.folders),
     )
     session.commit()
     return _repo_out(repo, RevisionStore(session).get_active(repo.id))
@@ -110,7 +155,7 @@ def request_scan(
             raise
     else:
         # Interim executor until a worker is deployed (ADR-0005); same code path either way.
-        background.add_task(execute_scan, run.id, session_factory=_factory_for(session), settings=settings)
+        background.add_task(_execute_with_progress, run.id, _factory_for(session), settings)
     return ScanQueued(analysis_run_id=run.id)
 
 
@@ -128,10 +173,20 @@ def get_run(analysis_run_id: uuid.UUID, session: SessionDep) -> AnalysisRunOut:
     return _run_out(run)
 
 
-def _factory_for(session):  # noqa: ANN001, ANN202
-    """Reuse the session's bind so background work hits the same database (incl. test overrides)."""
-    from sqlalchemy.orm import sessionmaker
+def _execute_with_progress(run_id: uuid.UUID, factory: sessionmaker[Session], settings: Settings) -> None:
+    def update(event: ScanProgress) -> None:
+        with _live_lock:
+            _live[run_id] = event
 
+    try:
+        execute_scan(run_id, session_factory=factory, settings=settings, on_progress=update)
+    finally:
+        with _live_lock:
+            _live.pop(run_id, None)
+
+
+def _factory_for(session: Session) -> sessionmaker[Session]:
+    """Reuse the session's bind so background work hits the same database (incl. test overrides)."""
     bind = session.get_bind()
     return (
         sessionmaker(bind=bind, expire_on_commit=False, autoflush=False) if bind is not None else get_session_factory()

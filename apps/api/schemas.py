@@ -29,6 +29,18 @@ class RepositoryCreate(BaseModel):
     local_path: str | None = Field(
         default=None, max_length=2048, description="dev-only; requires ALLOW_LOCAL_REPOSITORY_PATHS"
     )
+    folders: list[str] = Field(default_factory=list, max_length=100)
+
+
+class CheckoutFolders(BaseModel):
+    local_path: str = Field(min_length=1, max_length=2048)
+    folder: str = Field(default="", max_length=2048)
+    offset: int = Field(default=0, ge=0)
+
+
+class CheckoutFolderPage(BaseModel):
+    folders: list[str]
+    next_offset: int | None
 
 
 class RepositoryOut(BaseModel):
@@ -37,6 +49,7 @@ class RepositoryOut(BaseModel):
     remote_url: str | None
     default_branch: str | None
     active_revision_id: UUID | None
+    scan_folders: list[str] = Field(default_factory=list)
     created_at: datetime
 
 
@@ -51,6 +64,16 @@ class RevisionOut(BaseModel):
     analysis_run_id: UUID | None
 
 
+class ScanProgressOut(BaseModel):
+    elapsed_seconds: float
+    processed: int | None
+    total: int | None
+    unit: str | None
+    file_path: str | None
+    detail: str | None
+    stage_remaining_seconds: float | None
+
+
 class AnalysisRunOut(BaseModel):
     analysis_run_id: UUID
     repository_id: UUID
@@ -62,6 +85,7 @@ class AnalysisRunOut(BaseModel):
     error_code: str | None
     error_message: str | None
     stats: dict | None
+    progress: ScanProgressOut | None = None
 
 
 class ScanQueued(BaseModel):

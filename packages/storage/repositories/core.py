@@ -108,8 +108,9 @@ class RepositoryStore:
         if self.s.scalar(stmt) is None:
             raise RepositoryNotFoundError(f"repository {repository_id} not found")
 
-    def find_by_local_path(self, local_path: str) -> RepositoryRow | None:
-        return self.s.scalar(select(RepositoryRow).where(RepositoryRow.local_path == local_path))
+    def find_by_local_path(self, local_path: str, *, folders: tuple[str, ...] = ()) -> RepositoryRow | None:
+        rows = self.s.scalars(select(RepositoryRow).where(RepositoryRow.local_path == local_path))
+        return next((row for row in rows if tuple((row.metadata_ or {}).get("scan_folders", ())) == folders), None)
 
     def list(self, *, limit: int = 100, offset: int = 0) -> Sequence[RepositoryRow]:
         stmt = select(RepositoryRow).order_by(RepositoryRow.created_at).limit(limit).offset(offset)

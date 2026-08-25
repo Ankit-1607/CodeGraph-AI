@@ -8,16 +8,23 @@ const pageSize = 25;
 const repositoryPageSize = 100;
 const state = { repository: "", revision: null, symbol: null, view: "callers", search: null };
 let repoRequest, snapshotRequest, searchRequest, symbolRequest, viewRequest, refreshTimer;
+let scanPending = false;
+let folderRequest, currentFolder = "", nextFolderOffset = null;
+const selectedFolders = new Set();
 
-async function api(path, signal, body) {
+async function api(path, signal, body, showError = false) {
   const response = await fetch(path, {
     signal,
     ...(body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
   });
   if (!response.ok) {
-    const message = response.status === 401
+    let message = response.status === 401
       ? "This explorer requires a local server without API-key authentication. Ask the server owner for help."
       : `The server could not complete this request (HTTP ${response.status}).`;
+    if (showError && response.status === 400) {
+      const result = await response.json();
+      if (typeof result.error?.message === "string") message = result.error.message;
+    }
     throw Object.assign(new Error(message), { status: response.status });
   }
   return response.json();
@@ -41,6 +48,16 @@ function errorText(error) {
 
 function date(value) {
   return value ? new Date(value).toLocaleString() : "";
+}
+
+function timestamp(value) {
+  return Date.parse(/(?:Z|[+-]\d\d:\d\d)$/.test(value) ? value : `${value}Z`);
+}
+
+function duration(seconds) {
+  const total = Math.max(0, Math.round(seconds));
+  if (total < 60) return `${total}s`;
+  return `${Math.floor(total / 60)}m ${total % 60}s`;
 }
 
 function range(file, start, end) {
@@ -109,9 +126,11 @@ async function selectRepository(repository) {
   if (state.repository !== repository) {
     state.repository = repository;
     state.revision = null;
+    scanPending = false;
     clearExplorer();
     say("snapshot", "");
     say("scan-status", "");
+    say("scan-progress", "");
   }
   if (!repository) return;
   byId("setup").hidden = true;
@@ -133,29 +152,156 @@ async function selectRepository(repository) {
     byId("setup").hidden = Boolean(state.revision);
     byId("search-controls").disabled = !state.revision;
     const metadata = [revision?.branch_name, revision?.commit_sha?.slice(0, 12), date(revision?.completed_at)].filter(Boolean);
-    say("snapshot", state.revision
+    const scope = repo.scan_folders?.length ? ` Selected folders: ${repo.scan_folders.join(", ")}.` : "";
+    say("snapshot", (state.revision
       ? `Active snapshot${metadata.length ? ` · ${metadata.join(" · ")}` : ""}`
-      : "No completed snapshot is available.");
+      : "No completed snapshot is available.") + scope);
     if (runs.length) {
       const run = runs[0];
       const labels = { RUNNING: "in progress", QUEUED: "queued", SUCCEEDED: "completed", FAILED: "failed", CANCELLED: "cancelled" };
       const running = ["RUNNING", "QUEUED"].includes(run.status);
+      scanPending = running;
       const stage = run.stage && run.status !== "SUCCEEDED"
         ? ` · ${run.stage.toLowerCase().replaceAll("_", " ")}` : "";
       const detail = run.status === "FAILED" ? ` — ${run.error_message || "Check the server logs and try again."}` : "";
       const started = running && run.started_at ? ` · Started ${date(run.started_at)}` : "";
       say("scan-status", `Latest scan: ${labels[run.status] || run.status}${stage}${started}${detail}`
         + (running && state.revision ? " · Showing the last completed snapshot." : ""));
-      if (running) refreshTimer = setTimeout(() => selectRepository(repository), 5000);
+      const live = run.progress;
+      const limited = run.stats?.files_skipped_by_reason?.max_files_exceeded;
+      const elapsed = run.started_at
+        ? Math.max(live?.elapsed_seconds ?? 0, (Date.now() - timestamp(run.started_at)) / 1000)
+        : live?.elapsed_seconds;
+      const count = live?.processed != null
+        ? `${live.processed}${live.total != null ? `/${live.total}` : ""} ${live.unit ?? "processed"}` : null;
+      say("scan-progress", run.status === "RUNNING" ? [
+        elapsed != null ? `Elapsed: ${duration(elapsed)}` : null,
+        count, live?.file_path ? `File (last reported): ${live.file_path}` : null,
+        live?.detail,
+        live?.stage_remaining_seconds != null
+          ? `Estimated parsing time left: ${duration(live.stage_remaining_seconds)}` : null,
+        "Time left for full scan: not enough data to estimate.",
+      ].filter(Boolean).join(" · ") : [
+        run.stats?.duration_seconds != null ? `Scan duration: ${duration(run.stats.duration_seconds)}` : null,
+        run.status === "FAILED" && run.started_at && run.completed_at
+          ? `Elapsed before failure: ${duration((timestamp(run.completed_at) - timestamp(run.started_at)) / 1000)}` : null,
+        limited ? `File limit reached: ${limited} paths were skipped after the limit. Select a smaller scope or review MAX_REPOSITORY_FILES.` : null,
+      ].filter(Boolean).join(" · "));
+      if (running) refreshTimer = setTimeout(() => selectRepository(repository), 2000);
     } else {
+      scanPending = false;
       say("scan-status", "");
+      say("scan-progress", "");
     }
   } catch (error) {
     if (request.signal.aborted) return;
     say("repository-status", errorText(error));
     if (!state.revision) say("snapshot", "Snapshot status unavailable.");
+    if (scanPending) refreshTimer = setTimeout(() => selectRepository(repository), 5000);
   }
 }
+
+function renderSelectedFolders() {
+  byId("selected-folders").replaceChildren();
+  for (const folder of selectedFolders) {
+    const row = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = `Remove ${folder}`;
+    button.onclick = () => {
+      selectedFolders.delete(folder);
+      renderSelectedFolders();
+      for (const check of byId("folder-list").querySelectorAll("input")) {
+        if (check.value === folder) check.checked = false;
+      }
+    };
+    row.append(button);
+    byId("selected-folders").append(row);
+  }
+  say("start-index", selectedFolders.size ? `Index selected folders (${selectedFolders.size})` : "Index entire checkout");
+}
+
+async function browseFolders(folder = "", offset = 0) {
+  if (!byId("index-form").reportValidity()) return;
+  folderRequest?.abort();
+  const request = folderRequest = new AbortController();
+  byId("more-folders").hidden = true;
+  say("index-status", "Loading folders...");
+  try {
+    const page = await api(`${base}/local-folders`, request.signal, {
+      local_path: byId("checkout").value.trim(), folder, offset,
+    }, true);
+    if (request.signal.aborted) return;
+    currentFolder = folder;
+    nextFolderOffset = page.next_offset;
+    byId("folder-browser").hidden = false;
+    byId("parent-folder").disabled = !folder;
+    byId("more-folders").hidden = nextFolderOffset == null;
+    say("folder-location", folder || "Checkout root");
+    const list = byId("folder-list");
+    if (!offset) list.replaceChildren();
+    for (const path of page.folders) {
+      const name = path.split("/").at(-1);
+      const row = document.createElement("li");
+      const label = document.createElement("label");
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.value = path;
+      check.checked = selectedFolders.has(path);
+      check.onchange = () => {
+        if (check.checked && selectedFolders.size >= 100) {
+          check.checked = false;
+          say("index-status", "Select up to 100 folders, or select a parent folder.");
+          return;
+        }
+        if (check.checked) selectedFolders.add(path);
+        else selectedFolders.delete(path);
+        say("index-status", "");
+        renderSelectedFolders();
+      };
+      label.append(check, ` Include ${name} `);
+      const open = document.createElement("button");
+      open.type = "button";
+      open.textContent = `Open ${name}`;
+      open.onclick = () => browseFolders(path);
+      row.append(label, open);
+      list.append(row);
+    }
+    say("index-status", page.folders.length ? "" : "No subfolders here. Use Up to select this folder from its parent.");
+  } catch (error) {
+    if (!request.signal.aborted) say("index-status", errorText(error));
+  }
+}
+
+byId("checkout").addEventListener("input", () => {
+  folderRequest?.abort();
+  selectedFolders.clear();
+  renderSelectedFolders();
+  byId("folder-browser").hidden = true;
+  say("index-status", "");
+});
+byId("browse-folders").onclick = () => browseFolders();
+byId("parent-folder").onclick = () => browseFolders(currentFolder.split("/").slice(0, -1).join("/"));
+byId("more-folders").onclick = () => browseFolders(currentFolder, nextFolderOffset);
+byId("index-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  folderRequest?.abort();
+  byId("index-controls").disabled = true;
+  say("index-status", "Starting scan...");
+  try {
+    const repo = await api(base, undefined, {
+      local_path: byId("checkout").value.trim(), folders: [...selectedFolders],
+    }, true);
+    await api(`${base}/${repo.repository_id}/scans`, undefined, {}, true);
+    await selectRepository(repo.repository_id);
+    await loadRepositories();
+    say("index-status", "Scan queued. Follow its status in the Repository section.");
+  } catch (error) {
+    say("index-status", errorText(error));
+  } finally {
+    byId("index-controls").disabled = false;
+  }
+});
 
 async function find(append = false) {
   if (!state.revision) return;
