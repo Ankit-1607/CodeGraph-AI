@@ -93,6 +93,11 @@ class ScanQueued(BaseModel):
     status: str = "QUEUED"
 
 
+class SymbolSuggestion(BaseModel):
+    symbol_id: UUID
+    qualified_name: str
+
+
 class SymbolOut(BaseModel):
     symbol_id: UUID
     symbol_version_id: UUID

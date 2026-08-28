@@ -9,7 +9,7 @@ from itertools import batched
 import psycopg
 from psycopg import sql
 from psycopg.types.json import Jsonb
-from sqlalchemy import Row, case, func, insert, or_, select, update
+from sqlalchemy import Row, Select, case, func, insert, or_, select, update
 from sqlalchemy.orm import Session
 
 from packages.core.enums import (
@@ -364,15 +364,7 @@ class SymbolStore:
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[Sequence[SymbolVersionRow], int]:
-        stmt = select(SymbolVersionRow).where(SymbolVersionRow.revision_id == revision_id)
-        if query:
-            pattern = f"%{_escape_like(query)}%"
-            stmt = stmt.where(
-                or_(
-                    SymbolVersionRow.qualified_name.ilike(pattern, escape="\\"),
-                    SymbolVersionRow.name.ilike(pattern, escape="\\"),
-                )
-            )
+        stmt = self._matching_names(revision_id, query)
         if kinds:
             stmt = stmt.where(SymbolVersionRow.kind.in_([k.value for k in kinds]))
         if file_path:
@@ -380,6 +372,27 @@ class SymbolStore:
         total = self.s.scalar(select(func.count()).select_from(stmt.subquery())) or 0
         rows = self.s.scalars(stmt.order_by(SymbolVersionRow.qualified_name).limit(limit).offset(offset)).all()
         return rows, total
+
+    def suggest(self, revision_id: uuid.UUID, query: str | None) -> Sequence[SymbolVersionRow]:
+        kinds = (
+            (SymbolKind.CLASS, SymbolKind.INTERFACE, SymbolKind.ENUM, SymbolKind.METHOD, SymbolKind.CONSTRUCTOR)
+            if query else (SymbolKind.CLASS, SymbolKind.INTERFACE, SymbolKind.ENUM)
+        )
+        stmt = self._matching_names(revision_id, query).where(SymbolVersionRow.kind.in_([k.value for k in kinds]))
+        return self.s.scalars(stmt.order_by(SymbolVersionRow.qualified_name, SymbolVersionRow.id).limit(8)).all()
+
+    @staticmethod
+    def _matching_names(revision_id: uuid.UUID, query: str | None) -> Select[tuple[SymbolVersionRow]]:
+        stmt = select(SymbolVersionRow).where(SymbolVersionRow.revision_id == revision_id)
+        if not query:
+            return stmt
+        pattern = f"%{_escape_like(query)}%"
+        return stmt.where(
+            or_(
+                SymbolVersionRow.qualified_name.ilike(pattern, escape="\\"),
+                SymbolVersionRow.name.ilike(pattern, escape="\\"),
+            )
+        )
 
     def list_versions(self, revision_id: uuid.UUID) -> Sequence[SymbolVersionRow]:
         return self.s.scalars(select(SymbolVersionRow).where(SymbolVersionRow.revision_id == revision_id)).all()

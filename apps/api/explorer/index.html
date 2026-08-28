@@ -61,10 +61,13 @@
               <option value="phrase">Feature description</option>
             </select>
             <label for="query">Search query</label>
-            <input id="query" name="query" type="search" placeholder="e.g. processPayment" maxlength="256" required>
+            <input id="query" name="query" type="search" placeholder="e.g. processPayment" maxlength="256"
+                   autocomplete="off" aria-describedby="suggestion-status" required>
             <button type="submit">Search</button>
           </fieldset>
         </form>
+        <p id="suggestion-status" role="status"></p>
+        <ul id="suggestions" class="items" aria-label="Search suggestions"></ul>
         <p id="search-status" role="status">Select a repository with an active snapshot.</p>
         <ul id="results" class="items"></ul>
         <button id="more" type="button" hidden>Show more</button>

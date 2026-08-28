@@ -13,6 +13,7 @@ from apps.api.schemas import (
     SourceResponse,
     SymbolOut,
     SymbolPage,
+    SymbolSuggestion,
     TransitiveResponse,
 )
 from packages.core.enums import EdgeType, SymbolKind
@@ -48,6 +49,18 @@ def list_symbols(
     return SymbolPage(
         repository_id=repository_id, revision_id=revision.id, items=items, total=total, limit=limit, offset=offset
     )
+
+
+@router.get("/repositories/{repository_id}/symbols/suggestions", response_model=list[SymbolSuggestion])
+def suggest_symbols(
+    repository_id: uuid.UUID,
+    session: SessionDep,
+    revision_id: uuid.UUID | None = None,
+    q: str | None = Query(default=None, max_length=256),
+) -> list[SymbolSuggestion]:
+    revision = GraphService(session).revision(repository_id, revision_id)
+    rows = SymbolStore(session).suggest(revision.id, q.strip() if q else None)
+    return [SymbolSuggestion(symbol_id=row.symbol_id, qualified_name=row.qualified_name) for row in rows]
 
 
 @router.get("/repositories/{repository_id}/symbols/{symbol_id}", response_model=SymbolOut)

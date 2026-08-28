@@ -55,6 +55,24 @@ def test_explorer_fixture_workflow_api_contract(client: TestClient, scanned_fixt
     assert search.status_code == 200 and search.json()["hits"]
 
 
+def test_symbol_suggestions_start_with_types_and_match_inside_names(
+    client: TestClient, scanned_fixture: ScanSummary,
+) -> None:
+    url = f"{BASE}/{scanned_fixture.repository_id}/symbols/suggestions"
+    revision = {"revision_id": str(scanned_fixture.revision_id)}
+    initial = client.get(url, params=revision)
+    assert initial.status_code == 200
+    suggestions = initial.json()
+    assert 0 < len(suggestions) <= 8
+    assert all("(" not in item["qualified_name"] for item in suggestions)
+    matches = client.get(url, params={**revision, "q": "yMeNt(oRdEr"}).json()
+    assert {item["qualified_name"].rsplit(".", 1)[-1] for item in matches} == {
+        "processPayment(Order)", "processPayment(Order,String)",
+    }
+    assert len({item["symbol_id"] for item in matches}) == 2
+    assert client.get(url, params={**revision, "q": "%"}).json() == []
+
+
 def test_local_folder_browser_enforces_policy_and_scope(client: TestClient, monkeypatch) -> None:
     browse = f"{BASE}/local-folders"
     monkeypatch.setenv("ALLOW_LOCAL_REPOSITORY_PATHS", "false")

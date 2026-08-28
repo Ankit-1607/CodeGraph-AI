@@ -10,7 +10,9 @@ const state = { repository: "", revision: null, symbol: null, view: "callers", s
 let repoRequest, snapshotRequest, searchRequest, symbolRequest, viewRequest, refreshTimer;
 let scanPending = false;
 let folderRequest, currentFolder = "", nextFolderOffset = null;
+let suggestionTimer, suggestionRequest;
 const selectedFolders = new Set();
+const starterQueries = ["process an order payment", "load a customer record", "generate a report"];
 
 async function api(path, signal, body, showError = false) {
   const response = await fetch(path, {
@@ -92,6 +94,7 @@ function clearExplorer() {
   say("symbol-status", "Select a search result to explore it.");
   say("search-status", state.revision ? "Search the active snapshot." : "Select a repository with an active snapshot.");
   byId("search-controls").disabled = !state.revision;
+  queueSuggestions();
 }
 
 async function loadRepositories() {
@@ -303,6 +306,56 @@ byId("index-form").addEventListener("submit", async (event) => {
   }
 });
 
+function clearSuggestions() {
+  clearTimeout(suggestionTimer);
+  suggestionRequest?.abort();
+  byId("suggestions").replaceChildren();
+  say("suggestion-status", "");
+}
+
+function addSuggestion(label, choose) {
+  const row = document.createElement("li");
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.addEventListener("click", choose);
+  row.append(button);
+  byId("suggestions").append(row);
+}
+
+function queueSuggestions() {
+  clearSuggestions();
+  if (!state.revision) return;
+  const query = byId("query").value.trim();
+  if (byId("mode").value === "phrase") {
+    const matches = starterQueries.filter((text) => text.includes(query.toLowerCase()));
+    if (matches.length) say("suggestion-status", "Example feature searches");
+    for (const text of matches) addSuggestion(text, () => {
+      byId("query").value = text;
+      find();
+    });
+    return;
+  }
+  if (query.length === 1) {
+    say("suggestion-status", "Type at least two characters for suggestions, or press Enter to search.");
+    return;
+  }
+  suggestionTimer = setTimeout(async () => {
+    const request = suggestionRequest = new AbortController();
+    try {
+      const options = query ? { q: query } : {};
+      const items = await api(scoped(`${repoPath()}/symbols/suggestions`, options), request.signal);
+      if (request.signal.aborted) return;
+      say("suggestion-status", items.length
+        ? (query ? "Matching symbols · Select one to open it, or press Enter for all results." : "Suggested symbols")
+        : (query ? "No symbol suggestions." : "No symbols available to suggest."));
+      for (const symbol of items) addSuggestion(symbol.qualified_name, () => openSymbol(symbol.symbol_id));
+    } catch (error) {
+      if (!request.signal.aborted) say("suggestion-status", `Suggestions unavailable. ${errorText(error)}`);
+    }
+  }, query ? 180 : 0);
+}
+
 async function find(append = false) {
   if (!state.revision) return;
   const query = append ? state.search?.query : byId("query").value.trim();
@@ -315,6 +368,7 @@ async function find(append = false) {
   const mode = append ? state.search.mode : byId("mode").value;
   const offset = append ? state.search.offset : 0;
   if (!append) {
+    clearSuggestions();
     byId("results").replaceChildren();
     state.search = null;
   }
@@ -449,7 +503,9 @@ byId("repository").addEventListener("change", (event) => {
 byId("refresh").addEventListener("click", loadRepositories);
 byId("mode").addEventListener("change", () => {
   byId("query").placeholder = byId("mode").value === "phrase" ? "e.g. process an order payment" : "e.g. processPayment";
+  queueSuggestions();
 });
+byId("query").addEventListener("input", queueSuggestions);
 byId("search").addEventListener("submit", (event) => {
   event.preventDefault();
   find();
