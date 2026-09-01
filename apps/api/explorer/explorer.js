@@ -11,6 +11,7 @@ let repoRequest, snapshotRequest, searchRequest, symbolRequest, viewRequest, ref
 let scanPending = false;
 let folderRequest, currentFolder = "", nextFolderOffset = null;
 let suggestionTimer, suggestionRequest;
+let activeSuggestion = -1;
 const selectedFolders = new Set();
 const starterQueries = ["process an order payment", "load a customer record", "generate a report"];
 
@@ -308,24 +309,36 @@ byId("index-form").addEventListener("submit", async (event) => {
 
 function clearSuggestions() {
   clearTimeout(suggestionTimer);
+  suggestionTimer = undefined;
   suggestionRequest?.abort();
-  byId("suggestions").replaceChildren();
+  suggestionRequest = undefined;
+  const list = byId("suggestions");
+  list.hidden = true;
+  list.replaceChildren();
+  const input = byId("query");
+  input.setAttribute("aria-expanded", "false");
+  input.removeAttribute("aria-activedescendant");
+  activeSuggestion = -1;
   say("suggestion-status", "");
 }
 
 function addSuggestion(label, choose) {
+  const list = byId("suggestions");
   const row = document.createElement("li");
-  const button = document.createElement("button");
-  button.type = "button";
-  button.textContent = label;
-  button.addEventListener("click", choose);
-  row.append(button);
-  byId("suggestions").append(row);
+  row.id = `suggestion-${list.children.length}`;
+  row.setAttribute("role", "option");
+  row.setAttribute("aria-selected", "false");
+  row.textContent = label;
+  row.addEventListener("mousedown", (event) => event.preventDefault());
+  row.addEventListener("click", choose);
+  list.append(row);
+  list.hidden = false;
+  byId("query").setAttribute("aria-expanded", "true");
 }
 
 function queueSuggestions() {
   clearSuggestions();
-  if (!state.revision) return;
+  if (!state.revision || document.activeElement !== byId("query")) return;
   const query = byId("query").value.trim();
   if (byId("mode").value === "phrase") {
     const matches = starterQueries.filter((text) => text.includes(query.toLowerCase()));
@@ -341,6 +354,7 @@ function queueSuggestions() {
     return;
   }
   suggestionTimer = setTimeout(async () => {
+    suggestionTimer = undefined;
     const request = suggestionRequest = new AbortController();
     try {
       const options = query ? { q: query } : {};
@@ -352,6 +366,8 @@ function queueSuggestions() {
       for (const symbol of items) addSuggestion(symbol.qualified_name, () => openSymbol(symbol.symbol_id));
     } catch (error) {
       if (!request.signal.aborted) say("suggestion-status", `Suggestions unavailable. ${errorText(error)}`);
+    } finally {
+      if (suggestionRequest === request) suggestionRequest = undefined;
     }
   }, query ? 180 : 0);
 }
@@ -506,6 +522,32 @@ byId("mode").addEventListener("change", () => {
   queueSuggestions();
 });
 byId("query").addEventListener("input", queueSuggestions);
+byId("query").addEventListener("focus", queueSuggestions);
+byId("query").addEventListener("blur", clearSuggestions);
+byId("query").addEventListener("keydown", (event) => {
+  if (event.isComposing) return;
+  const options = byId("suggestions").children;
+  if (event.key === "Escape" && (options.length || suggestionTimer || suggestionRequest)) {
+    event.preventDefault();
+    clearSuggestions();
+  } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    if (!options.length) {
+      queueSuggestions();
+      return;
+    }
+    options[activeSuggestion]?.setAttribute("aria-selected", "false");
+    const next = activeSuggestion + (event.key === "ArrowDown" ? 1 : -1);
+    activeSuggestion = next < 0 ? options.length - 1 : next % options.length;
+    const option = options[activeSuggestion];
+    option.setAttribute("aria-selected", "true");
+    event.currentTarget.setAttribute("aria-activedescendant", option.id);
+    option.scrollIntoView({ block: "nearest" });
+  } else if (event.key === "Enter" && activeSuggestion >= 0) {
+    event.preventDefault();
+    options[activeSuggestion].click();
+  }
+});
 byId("search").addEventListener("submit", (event) => {
   event.preventDefault();
   find();

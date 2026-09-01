@@ -104,9 +104,10 @@ Once the fixture scan completes, search for `processPayment`. Open **PaymentServ
 with `String`, then select **OrderService.processOrder** under **Callers**. **Callees** lists
 outgoing resolved calls; **Impact** lists known code that could be affected by a change.
 
-Name search suggests symbols before you type and shows case-insensitive matches anywhere in
-the name as you type (for example, `yment` matches `processPayment`). Pick a suggestion to
-open it, or submit the query to see all matches. **Feature description** shows example
+Focus the search box to open the suggestions dropdown. Name search matches anywhere in the
+name, ignoring case (for example, `yment` matches `processPayment`). Click a suggestion or
+use the arrow keys and Enter to open it. Press Escape to close the dropdown, or submit the
+query without selecting a suggestion to see all matches. **Feature description** shows example
 queries and accepts free text for ranked retrieval; try `process an order payment`.
 There is no LLM requirement. Keep `LLM_ENABLED=false` and `EMBEDDING_PROVIDER=hashing` for
 offline use. Source shown in the explorer comes from the stored snapshot, not arbitrary

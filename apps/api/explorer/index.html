@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CodeGraph AI | Repository explorer</title>
-  <link rel="stylesheet" href="/explorer-assets/styles.css">
-  <script type="module" src="/explorer-assets/explorer.js"></script>
+  <link rel="stylesheet" href="/explorer-assets/styles.css?v=2">
+  <script type="module" src="/explorer-assets/explorer.js?v=2"></script>
 </head>
 <body>
   <header><h1>CodeGraph AI</h1><p>Java repository explorer</p></header>
@@ -61,13 +61,16 @@
               <option value="phrase">Feature description</option>
             </select>
             <label for="query">Search query</label>
-            <input id="query" name="query" type="search" placeholder="e.g. processPayment" maxlength="256"
-                   autocomplete="off" aria-describedby="suggestion-status" required>
+            <div class="query-field">
+              <input id="query" name="query" type="search" placeholder="e.g. processPayment" maxlength="256"
+                     autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false"
+                     aria-controls="suggestions" required>
+              <ul id="suggestions" role="listbox" aria-label="Search suggestions" hidden></ul>
+              <span id="suggestion-status" class="visually-hidden" role="status"></span>
+            </div>
             <button type="submit">Search</button>
           </fieldset>
         </form>
-        <p id="suggestion-status" role="status"></p>
-        <ul id="suggestions" class="items" aria-label="Search suggestions"></ul>
         <p id="search-status" role="status">Select a repository with an active snapshot.</p>
         <ul id="results" class="items"></ul>
         <button id="more" type="button" hidden>Show more</button>
