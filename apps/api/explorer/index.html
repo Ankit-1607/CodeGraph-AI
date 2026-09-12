@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CodeGraph AI | Repository explorer</title>
-  <link rel="stylesheet" href="/explorer-assets/styles.css?v=2">
-  <script type="module" src="/explorer-assets/explorer.js?v=2"></script>
+  <link rel="stylesheet" href="/explorer-assets/styles.css?v=3">
+  <script type="module" src="/explorer-assets/explorer.js?v=3"></script>
 </head>
 <body>
   <header><h1>CodeGraph AI</h1><p>Java repository explorer</p></header>
@@ -21,6 +21,11 @@
       <p id="snapshot"></p>
       <p id="scan-status" role="status"></p>
       <p id="scan-progress"></p>
+      <div class="controls">
+        <button id="refresh-index" type="button" hidden>Update selected files or folders</button>
+        <button id="delete-index" type="button" hidden>Delete index</button>
+      </div>
+      <p id="index-action-status" role="status"></p>
       <div id="setup" hidden>
         <p>Scan a Java checkout from this project's terminal, then refresh here. For a quick start:</p>
         <pre>uv run python -m scripts.scan_local_repo ./tests/fixtures/fixture-java-project</pre>
@@ -32,10 +37,22 @@
         <summary id="index-title">Index a local Java checkout</summary>
         <form id="index-form">
           <fieldset id="index-controls">
-            <label for="checkout">Path on the CodeGraph AI server</label>
-            <input id="checkout" required maxlength="2048" placeholder="C:\repos\my-java-project">
+            <div id="checkout-path">
+              <label for="checkout">Path on the CodeGraph AI server</label>
+              <input id="checkout" required maxlength="2048" placeholder="C:\repos\my-java-project">
+            </div>
+            <div id="refresh-paths" hidden>
+              <p id="refresh-target"></p>
+              <p>Only selected paths are read from disk. Other files keep their indexed contents. Dependencies are rebuilt across the full snapshot.</p>
+              <label for="refresh-files">Java file paths relative to the checkout (one per line)</label>
+              <textarea id="refresh-files" rows="3" spellcheck="false"></textarea>
+              <button id="use-symbol-file" type="button" hidden>Use open symbol’s file</button>
+              <label for="refresh-folders">Other folder paths (optional, one per line)</label>
+              <textarea id="refresh-folders" rows="2" spellcheck="false"></textarea>
+              <button id="cancel-refresh" type="button">Back to new index</button>
+            </div>
             <button id="browse-folders" type="button">Browse folders</button>
-            <p>Select one or more repository-relative folders (including package directories), or leave empty to index the entire checkout. Selected folders are scanned together. References to code outside them may remain unresolved.</p>
+            <p id="new-index-help">Select one or more repository-relative folders (including package directories), or leave empty to index the entire checkout. Selected folders are scanned together. References to code outside them may remain unresolved.</p>
             <div id="folder-browser" hidden>
               <p id="folder-location"></p>
               <button id="parent-folder" type="button">Up one folder</button>

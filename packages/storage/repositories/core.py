@@ -9,7 +9,7 @@ from itertools import batched
 import psycopg
 from psycopg import sql
 from psycopg.types.json import Jsonb
-from sqlalchemy import Row, Select, case, func, insert, or_, select, update
+from sqlalchemy import Row, Select, case, delete, func, insert, or_, select, update
 from sqlalchemy.orm import Session
 
 from packages.core.enums import (
@@ -37,6 +37,7 @@ from packages.storage.models.core import (
     SymbolRow,
     SymbolVersionRow,
 )
+from packages.storage.models.llm import LLMRequestLogRow
 
 
 def to_graph_node(sv: SymbolVersionRow, file_path: str, package: str | None = None) -> GraphNode:
@@ -111,6 +112,10 @@ class RepositoryStore:
     def find_by_local_path(self, local_path: str, *, folders: tuple[str, ...] = ()) -> RepositoryRow | None:
         rows = self.s.scalars(select(RepositoryRow).where(RepositoryRow.local_path == local_path))
         return next((row for row in rows if tuple((row.metadata_ or {}).get("scan_folders", ())) == folders), None)
+
+    def delete_index(self, repository_id: uuid.UUID) -> None:
+        self.s.execute(delete(LLMRequestLogRow).where(LLMRequestLogRow.repository_id == repository_id))
+        self.s.execute(delete(RepositoryRow).where(RepositoryRow.id == repository_id))
 
     def list(self, *, limit: int = 100, offset: int = 0) -> Sequence[RepositoryRow]:
         stmt = select(RepositoryRow).order_by(RepositoryRow.created_at).limit(limit).offset(offset)
@@ -204,8 +209,8 @@ class AnalysisRunStore:
     def __init__(self, session: Session) -> None:
         self.s = session
 
-    def create(self, repository_id: uuid.UUID) -> AnalysisRunRow:
-        row = AnalysisRunRow(repository_id=repository_id, status=AnalysisRunStatus.QUEUED)
+    def create(self, repository_id: uuid.UUID, *, selection: dict[str, list[str]] | None = None) -> AnalysisRunRow:
+        row = AnalysisRunRow(repository_id=repository_id, status=AnalysisRunStatus.QUEUED, selection=selection)
         self.s.add(row)
         self.s.flush()
         return row

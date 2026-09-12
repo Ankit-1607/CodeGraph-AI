@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Annotated
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -32,10 +33,18 @@ class RepositoryCreate(BaseModel):
     folders: list[str] = Field(default_factory=list, max_length=100)
 
 
-class CheckoutFolders(BaseModel):
-    local_path: str = Field(min_length=1, max_length=2048)
+class FolderLocation(BaseModel):
     folder: str = Field(default="", max_length=2048)
     offset: int = Field(default=0, ge=0)
+
+
+class CheckoutFolders(FolderLocation):
+    local_path: str = Field(min_length=1, max_length=2048)
+
+
+class PartialRefresh(BaseModel):
+    files: list[Annotated[str, Field(min_length=1, max_length=2048)]] = Field(default_factory=list, max_length=100)
+    folders: list[Annotated[str, Field(min_length=1, max_length=2048)]] = Field(default_factory=list, max_length=100)
 
 
 class CheckoutFolderPage(BaseModel):
@@ -49,6 +58,7 @@ class RepositoryOut(BaseModel):
     remote_url: str | None
     default_branch: str | None
     active_revision_id: UUID | None
+    is_local: bool = False
     scan_folders: list[str] = Field(default_factory=list)
     created_at: datetime
 

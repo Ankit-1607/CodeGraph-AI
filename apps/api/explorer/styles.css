@@ -50,7 +50,7 @@ fieldset { display: grid; gap: .45rem; border: 0; padding: 0; margin: 0; min-wid
 #suggestions [role="option"] { cursor: pointer; padding: .4rem .55rem; overflow-wrap: anywhere; }
 #suggestions [role="option"]:is(:hover, [aria-selected="true"]) { background: var(--tint); color: var(--accent); }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-button, input, select { font: inherit; color: inherit; border: 1px solid var(--border); background: var(--surface); border-radius: .35rem; padding: .45rem .65rem; max-width: 100%; }
+button, input, select, textarea { font: inherit; color: inherit; border: 1px solid var(--border); background: var(--surface); border-radius: .35rem; padding: .45rem .65rem; max-width: 100%; }
 button:not(:disabled), summary { cursor: pointer; }
 button:disabled { opacity: .6; }
 button:is(:hover, [aria-pressed="true"], [aria-current="true"]):not(:disabled) { background: var(--tint); color: var(--accent); border-color: var(--accent); }
@@ -60,6 +60,7 @@ button:is(:hover, [aria-pressed="true"], [aria-current="true"]):not(:disabled) {
 .items small { display: block; color: var(--muted); }
 #index-form { margin-top: .75rem; }
 #index-controls button { justify-self: start; }
+#refresh-paths:not([hidden]) { display: grid; gap: .45rem; }
 #folder-list { max-height: 20rem; overflow: auto; }
 #folder-list li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
 #folder-list button, #selected-folders button { width: auto; }

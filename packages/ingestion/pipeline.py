@@ -7,7 +7,7 @@ import logging
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -33,7 +33,9 @@ from packages.ingestion.progress import ScanMonitor, ScanProgress
 from packages.ingestion.scanner import (
     DiscoveredFile,
     discover_files,
+    prepare_refresh,
     read_source,
+    refresh_path,
     resolve_repository_root,
 )
 from packages.parsers.registry import get_parser_for_language
@@ -146,8 +148,10 @@ def scan_local_repository(
             run = runs.get(run_id)
             if run is None or run.repository_id != repo.id or run.status != AnalysisRunStatus.RUNNING:
                 raise IngestionError("scan requires a claimed analysis run for this repository")
+        selection = run.selection
+        commit_sha = git.commit_sha if selection is None else None
         revision = RevisionStore(s).create(
-            repo.id, commit_sha=git.commit_sha, branch_name=git.branch_name, analysis_run_id=run.id
+            repo.id, commit_sha=commit_sha, branch_name=git.branch_name, analysis_run_id=run.id
         )
         run.revision_id = revision.id
         s.commit()
@@ -166,7 +170,7 @@ def scan_local_repository(
                 if next_stage != AnalysisStage.DISCOVERY:
                     runs.set_stage(run, next_stage)
 
-            stats = _execute(s, set_stage, repo_id, rev_id, root, settings, monitor, folders)
+            stats = _execute(s, set_stage, repo_id, rev_id, root, settings, monitor, folders, selection)
             RevisionStore(s).publish(RevisionStore(s).get(rev_id))
             stats["duration_seconds"] = round(time.perf_counter() - monitor.started, 3)
             stats["stage_seconds"] = {
@@ -187,10 +191,10 @@ def scan_local_repository(
             s.commit()
         monitor.emit("failed", detail=error)
         return ScanSummary(
-            repo_id, repo_name, run_id, rev_id, git.commit_sha, AnalysisRunStatus.FAILED, {}, error=error
+            repo_id, repo_name, run_id, rev_id, commit_sha, AnalysisRunStatus.FAILED, {}, error=error
         )
     monitor.emit("completed")
-    return ScanSummary(repo_id, repo_name, run_id, rev_id, git.commit_sha, AnalysisRunStatus.SUCCEEDED, stats)
+    return ScanSummary(repo_id, repo_name, run_id, rev_id, commit_sha, AnalysisRunStatus.SUCCEEDED, stats)
 
 
 # -- stages --------------------------------------------------------------------------------
@@ -205,17 +209,48 @@ def _execute(
     settings: Settings,
     monitor: ScanMonitor,
     folders: tuple[str, ...],
+    selection: dict[str, list[str]] | None,
 ) -> dict[str, object]:
     set_stage(AnalysisStage.DISCOVERY)
+    retained: dict[str, str] = {}
+    previous_files: Sequence[FileRow] = ()
+    selected = None
+    candidates = None
+    if selection is not None:
+        previous = RevisionStore(session).resolve(repo_id, None)
+        previous_files = FileStore(session).list(previous.id)
+        selected, existing = prepare_refresh(root, selection, folders, (row.path for row in previous_files))
+        candidates = existing.candidates(root)
     discovery = discover_files(
         root, max_file_size_bytes=settings.max_file_size_bytes, max_files=settings.max_repository_files,
-        folders=folders,
+        folders=folders, candidates=candidates,
         on_file=lambda path, seen: monitor.emit("running", seen, unit="files visited", file_path=path),
     )
-    file_count = len(discovery.files)
-    if folders and not file_count:
+    refreshed = len(discovery.files)
+    if selection is None and folders and not refreshed:
         raise IngestionError("no eligible Java files were found in the selected folders")
     skipped = dict(Counter(item.reason for item in discovery.skipped))
+    if selected is not None:
+        if skipped.keys() - {"unsupported_language"}:
+            raise IngestionError("selected files could not all be read within scan limits; review the paths and limits")
+        from_disk = {Path(file.path) for file in discovery.files}
+        for row in previous_files:
+            path = Path(row.path)
+            if selected.includes(path):
+                if path not in from_disk and refresh_path(root, row.path)[1]:
+                    raise IngestionError("an indexed file in the selection was skipped; retry after checking its path")
+                continue
+            if row.content is None:
+                raise IngestionError("an unchanged file has no stored source; rebuild the entire index first")
+            retained[row.path] = row.content
+            discovery.files.append(DiscoveredFile(
+                row.path, root / path, Language(row.language), row.size_bytes, row.content_hash,
+            ))
+        if len(discovery.files) > settings.max_repository_files:
+            raise IngestionError("the combined snapshot exceeds MAX_REPOSITORY_FILES")
+        discovery.files.sort(key=lambda file: file.path)
+    del previous_files
+    file_count = len(discovery.files)
     stats: dict[str, object] = {
         "files_discovered": file_count,
         "files_skipped": len(discovery.skipped),
@@ -224,8 +259,10 @@ def _execute(
         "source_bytes": sum(f.size_bytes for f in discovery.files),
     }
     stats["incremental"] = _diff_against_previous(session, repo_id, rev_id, discovery.files)
+    if selection is not None:
+        stats["partial_refresh"] = {"files_read_from_disk": refreshed, "files_retained": len(retained)}
     monitor.emit(
-        "completed", file_count, discovery.total_seen, "files accepted", f"Skipped: {skipped}" if skipped else None
+        "completed", refreshed, discovery.total_seen, "files accepted", f"Skipped: {skipped}" if skipped else None
     )
 
     set_stage(AnalysisStage.PARSING)
@@ -233,7 +270,15 @@ def _execute(
     monitor.emit("running", 0, file_count, "files parsed")
     for count, f in enumerate(discovery.files, 1):
         monitor.emit("running", count - 1, file_count, "files parsed", file_path=f.path)
-        source = read_source(f)
+        if f.path in retained:
+            source = retained.pop(f.path)
+        elif selection is not None:
+            path, exists = refresh_path(root, f.path)
+            if not exists or path.as_posix() != f.path:
+                raise IngestionError("a selected file moved during refresh; retry after saving edits")
+            source = read_source(f, verify_hash=True)
+        else:
+            source = read_source(f)
         parsed.append((f, _parse(f, source), source))
     stats["files_parsed"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.SUCCESS)
     stats["files_partial"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.PARTIAL)

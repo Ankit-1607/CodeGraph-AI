@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
 from threading import Lock
 
 from fastapi import APIRouter, BackgroundTasks, status
@@ -11,6 +12,8 @@ from apps.api.schemas import (
     AnalysisRunOut,
     CheckoutFolderPage,
     CheckoutFolders,
+    FolderLocation,
+    PartialRefresh,
     RepositoryCreate,
     RepositoryOut,
     RevisionOut,
@@ -23,7 +26,7 @@ from packages.core.exceptions import IngestionError, NotFoundError
 from packages.ingestion.filters import is_ignored_dir
 from packages.ingestion.progress import ScanProgress
 from packages.ingestion.scanner import resolve_scope_folder
-from packages.ingestion.service import execute_scan, local_checkout_root, queue_scan, register_repository
+from packages.ingestion.service import delete_index, execute_scan, local_checkout_root, queue_scan, register_repository
 from packages.storage.database import get_session_factory
 from packages.storage.models.core import AnalysisRunRow, RepositoryRow, RevisionRow
 from packages.storage.repositories.core import AnalysisRunStore, RepositoryStore, RevisionStore
@@ -40,6 +43,7 @@ def _repo_out(repo: RepositoryRow, active: RevisionRow | None) -> RepositoryOut:
         remote_url=repo.remote_url,
         default_branch=repo.default_branch,
         active_revision_id=active.id if active else None,
+        is_local=repo.local_path is not None,
         scan_folders=(repo.metadata_ or {}).get("scan_folders", []),
         created_at=repo.created_at,
     )
@@ -90,7 +94,23 @@ def _run_out(run: AnalysisRunRow) -> AnalysisRunOut:
 
 @router.post("/repositories/local-folders", response_model=CheckoutFolderPage)
 def browse_checkout_folders(body: CheckoutFolders, settings: SettingsDep) -> CheckoutFolderPage:
-    root = local_checkout_root(settings, body.local_path)
+    return _folder_page(local_checkout_root(settings, body.local_path), body)
+
+
+@router.post("/repositories/{repository_id}/local-folders", response_model=CheckoutFolderPage)
+def browse_registered_folders(
+    repository_id: uuid.UUID, body: FolderLocation, session: SessionDep, settings: SettingsDep,
+) -> CheckoutFolderPage:
+    repo = RepositoryStore(session).get(repository_id)
+    if repo.local_path is None:
+        raise IngestionError("folder browsing requires a local checkout")
+    root = local_checkout_root(settings, repo.local_path)
+    if root != Path(repo.local_path):
+        raise IngestionError("the registered checkout path now points elsewhere; register the new path instead")
+    return _folder_page(root, body)
+
+
+def _folder_page(root: Path, body: FolderLocation) -> CheckoutFolderPage:
     parent = resolve_scope_folder(root, body.folder) if body.folder else root
     try:
         folders = sorted(
@@ -129,6 +149,12 @@ def get_repository(repository_id: uuid.UUID, session: SessionDep) -> RepositoryO
     return _repo_out(repo, RevisionStore(session).get_active(repo.id))
 
 
+@router.delete("/repositories/{repository_id}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_repository_index(repository_id: uuid.UUID, session: SessionDep) -> None:
+    delete_index(session, repository_id)
+    session.commit()
+
+
 @router.get("/repositories/{repository_id}/revisions", response_model=list[RevisionOut])
 def list_revisions(repository_id: uuid.UUID, session: SessionDep, limit: int = 50) -> list[RevisionOut]:
     RepositoryStore(session).get(repository_id)
@@ -137,9 +163,17 @@ def list_revisions(repository_id: uuid.UUID, session: SessionDep, limit: int = 5
 
 @router.post("/repositories/{repository_id}/scans", response_model=ScanQueued, status_code=status.HTTP_202_ACCEPTED)
 def request_scan(
-    repository_id: uuid.UUID, session: SessionDep, settings: SettingsDep, background: BackgroundTasks
+    repository_id: uuid.UUID, session: SessionDep, settings: SettingsDep, background: BackgroundTasks,
+    body: PartialRefresh | None = None,
 ) -> ScanQueued:
-    run = queue_scan(session, repository_id)
+    if body is not None and not (body.files or body.folders):
+        # Preserve clients that send an empty JSON object for an ordinary full scan.
+        if body.model_fields_set:
+            raise IngestionError("select at least one Java file or folder to refresh")
+        body = None
+    run = queue_scan(
+        session, repository_id, selection=body.model_dump() if body is not None else None, settings=settings,
+    )
     session.commit()
     if settings.scan_executor == "celery":
         try:

@@ -100,6 +100,19 @@ best-effort for a single API process using `SCAN_EXECUTOR=background`; another p
 Celery worker will show the persisted scan status instead. A previous successful snapshot
 remains usable while a rescan runs or if it fails.
 
+To pick up local edits, select an existing local index and click **Update selected files or
+folders**. Enter checkout-relative Java paths, use the open symbol's file, or select folders
+in the picker. A scoped index only accepts paths inside its original scope. To remove a
+deleted file or folder from the index, enter its former path. Unselected files keep their
+stored contents, even if they have changed on disk. CodeGraph AI reparses the combined
+snapshot and rebuilds dependencies so calls from unchanged files stay accurate. This is a
+selective disk refresh, not a guarantee of a fast incremental build.
+
+To remove indexed data, select an index and click **Delete index**. Confirm the deletion to
+remove its revisions, scan history, and other indexed data from CodeGraph AI. This does not
+delete checkout files or other full or scoped indexes. Deletion is blocked while that index
+has a queued or running scan.
+
 Once the fixture scan completes, search for `processPayment`. Open **PaymentService.processPayment(Order)**, not the overload
 with `String`, then select **OrderService.processOrder** under **Callers**. **Callees** lists
 outgoing resolved calls; **Impact** lists known code that could be affected by a change.

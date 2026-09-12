@@ -67,6 +67,7 @@ class AnalysisRunRow(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
     error_code: Mapped[str | None] = mapped_column(String(64))
     error_message: Mapped[str | None] = mapped_column(Text)
     stats: Mapped[dict | None] = mapped_column(JSONType)
+    selection: Mapped[dict[str, list[str]] | None] = mapped_column(JSONType)
 
 
 class FileRow(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):

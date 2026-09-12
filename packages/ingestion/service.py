@@ -20,7 +20,7 @@ from packages.ingestion.progress import ScanProgress
 from packages.ingestion.remote import clone_repository, validate_branch, validate_remote_url
 from packages.ingestion.scanner import normalize_scope, resolve_repository_root
 from packages.storage.models.core import AnalysisRunRow, RepositoryRow
-from packages.storage.repositories.core import AnalysisRunStore, RepositoryStore
+from packages.storage.repositories.core import AnalysisRunStore, RepositoryStore, RevisionStore
 
 logger = logging.getLogger(__name__)
 
@@ -67,13 +67,33 @@ def local_checkout_root(settings: Settings, path: str) -> Path:
     return resolve_repository_root(path)
 
 
-def queue_scan(session: Session, repository_id: uuid.UUID) -> AnalysisRunRow:
-    RepositoryStore(session).lock(repository_id)
+def queue_scan(
+    session: Session,
+    repository_id: uuid.UUID,
+    *,
+    selection: dict[str, list[str]] | None = None,
+    settings: Settings | None = None,
+) -> AnalysisRunRow:
+    repos = RepositoryStore(session)
+    repos.lock(repository_id)
     runs = AnalysisRunStore(session)
     pending = runs.pending(repository_id)
     if pending is not None:
         raise IngestionError(f"repository already has a queued or running scan: {pending}")
-    return runs.create(repository_id)
+    if selection is not None:
+        if settings is None or not settings.allow_local_repository_paths or repos.get(repository_id).local_path is None:
+            raise IngestionError("partial refreshes require a local checkout and ALLOW_LOCAL_REPOSITORY_PATHS=true")
+        if RevisionStore(session).get_active(repository_id) is None:
+            raise IngestionError("complete an initial scan before refreshing selected paths")
+    return runs.create(repository_id, selection=selection)
+
+
+def delete_index(session: Session, repository_id: uuid.UUID) -> None:
+    repos = RepositoryStore(session)
+    repos.lock(repository_id)
+    if AnalysisRunStore(session).pending(repository_id) is not None:
+        raise IngestionError("wait for the queued or running scan to finish before deleting the index")
+    repos.delete_index(repository_id)
 
 
 def execute_scan(
@@ -87,10 +107,15 @@ def execute_scan(
             return None
         repo = RepositoryStore(s).get(run.repository_id)
         repo_id, remote_url, branch, local_path = repo.id, repo.remote_url, repo.default_branch, repo.local_path
+        partial = run.selection is not None
         s.commit()
     try:
+        if partial and (not local_path or not settings.allow_local_repository_paths):
+            raise IngestionError("partial refreshes require a local checkout and ALLOW_LOCAL_REPOSITORY_PATHS=true")
         if local_path:
             root = Path(local_path)
+            if partial and resolve_repository_root(root) != root:
+                raise IngestionError("the registered checkout path now points elsewhere; register the new path instead")
         else:
             root = _materialize_remote(repo_id, remote_url or "", branch, settings)
         return scan_local_repository(

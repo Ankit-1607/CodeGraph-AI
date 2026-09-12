@@ -10,15 +10,16 @@ const state = { repository: "", revision: null, symbol: null, view: "callers", s
 let repoRequest, snapshotRequest, searchRequest, symbolRequest, viewRequest, refreshTimer;
 let scanPending = false;
 let folderRequest, currentFolder = "", nextFolderOffset = null;
+let indexMode = "new", indexActionPending = false;
 let suggestionTimer, suggestionRequest;
 let activeSuggestion = -1;
 const selectedFolders = new Set();
 const starterQueries = ["process an order payment", "load a customer record", "generate a report"];
 
-async function api(path, signal, body, showError = false) {
+async function api(path, signal, body, showError = false, method = body ? "POST" : "GET") {
   const response = await fetch(path, {
-    signal,
-    ...(body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+    signal, method,
+    ...(body ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
   });
   if (!response.ok) {
     let message = response.status === 401
@@ -30,6 +31,7 @@ async function api(path, signal, body, showError = false) {
     }
     throw Object.assign(new Error(message), { status: response.status });
   }
+  if (response.status === 204) return;
   return response.json();
 }
 
@@ -89,6 +91,8 @@ function clearExplorer() {
   viewRequest?.abort();
   state.search = null;
   state.symbol = null;
+  state.symbolFile = null;
+  byId("use-symbol-file").hidden = true;
   byId("results").replaceChildren();
   byId("more").hidden = true;
   byId("details").hidden = true;
@@ -128,6 +132,8 @@ async function selectRepository(repository) {
   clearTimeout(refreshTimer);
   snapshotRequest?.abort();
   if (state.repository !== repository) {
+    state.repo = null;
+    setIndexMode("new");
     state.repository = repository;
     state.revision = null;
     scanPending = false;
@@ -135,6 +141,8 @@ async function selectRepository(repository) {
     say("snapshot", "");
     say("scan-status", "");
     say("scan-progress", "");
+    say("index-action-status", "");
+    renderIndexActions();
   }
   if (!repository) return;
   byId("setup").hidden = true;
@@ -147,6 +155,7 @@ async function selectRepository(repository) {
       api(`${url}/analysis-runs?limit=1`, request.signal),
     ]);
     if (request.signal.aborted) return;
+    state.repo = repo;
     const revision = revisions.find((item) => item.revision_id === repo.active_revision_id);
     if (state.revision !== repo.active_revision_id) {
       state.revision = repo.active_revision_id;
@@ -157,8 +166,9 @@ async function selectRepository(repository) {
     byId("search-controls").disabled = !state.revision;
     const metadata = [revision?.branch_name, revision?.commit_sha?.slice(0, 12), date(revision?.completed_at)].filter(Boolean);
     const scope = repo.scan_folders?.length ? ` Selected folders: ${repo.scan_folders.join(", ")}.` : "";
+    const partial = runs.find((run) => run.revision_id === revision?.revision_id)?.stats?.partial_refresh;
     say("snapshot", (state.revision
-      ? `Active snapshot${metadata.length ? ` · ${metadata.join(" · ")}` : ""}`
+      ? `Active snapshot${partial ? " · Partial refresh" : ""}${metadata.length ? ` · ${metadata.join(" · ")}` : ""}`
       : "No completed snapshot is available.") + scope);
     if (runs.length) {
       const run = runs[0];
@@ -197,6 +207,7 @@ async function selectRepository(repository) {
       say("scan-status", "");
       say("scan-progress", "");
     }
+    renderIndexActions();
   } catch (error) {
     if (request.signal.aborted) return;
     say("repository-status", errorText(error));
@@ -204,6 +215,69 @@ async function selectRepository(repository) {
     if (scanPending) refreshTimer = setTimeout(() => selectRepository(repository), 5000);
   }
 }
+
+function renderIndexActions() {
+  const update = byId("refresh-index");
+  const remove = byId("delete-index");
+  update.hidden = !state.repo?.is_local || !state.revision;
+  remove.hidden = !state.repo;
+  update.disabled = remove.disabled = scanPending || indexActionPending;
+}
+
+function setIndexMode(mode) {
+  indexMode = mode;
+  const refreshing = mode === "refresh";
+  folderRequest?.abort();
+  selectedFolders.clear();
+  byId("folder-browser").hidden = true;
+  byId("refresh-paths").hidden = !refreshing;
+  byId("checkout-path").hidden = refreshing;
+  byId("checkout").disabled = refreshing;
+  byId("new-index-help").hidden = refreshing;
+  byId("use-symbol-file").hidden = !state.symbolFile;
+  byId("refresh-files").value = "";
+  byId("refresh-folders").value = "";
+  say("refresh-target", refreshing ? `Updating: ${state.repo.name}` : "");
+  say("index-title", refreshing ? "Update an existing index" : "Index a local Java checkout");
+  say("index-status", "");
+  renderSelectedFolders();
+}
+
+function pathLines(id) {
+  return byId(id).value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+}
+
+byId("refresh-index").onclick = () => {
+  setIndexMode("refresh");
+  byId("index-panel").open = true;
+  byId("refresh-files").focus();
+};
+byId("cancel-refresh").onclick = () => {
+  setIndexMode("new");
+  byId("checkout").focus();
+};
+byId("use-symbol-file").onclick = () => {
+  if (!state.symbolFile) return;
+  byId("refresh-files").value = [...new Set([...pathLines("refresh-files"), state.symbolFile])].join("\n");
+};
+byId("delete-index").onclick = async () => {
+  const { repository, repo } = state;
+  if (!repo || !window.confirm(`Delete the index for "${repo.name}" and all its scan history? `
+    + "Checkout files and other indexes will not be deleted.")) return;
+  indexActionPending = true;
+  renderIndexActions();
+  say("index-action-status", "Deleting index...");
+  try {
+    await api(`${base}/${encodeURIComponent(repository)}`, undefined, undefined, true, "DELETE");
+    await loadRepositories();
+    say("index-action-status", "Index deleted. Checkout files were not changed.");
+  } catch (error) {
+    say("index-action-status", errorText(error));
+  } finally {
+    indexActionPending = false;
+    renderIndexActions();
+  }
+};
 
 function renderSelectedFolders() {
   byId("selected-folders").replaceChildren();
@@ -222,7 +296,8 @@ function renderSelectedFolders() {
     row.append(button);
     byId("selected-folders").append(row);
   }
-  say("start-index", selectedFolders.size ? `Index selected folders (${selectedFolders.size})` : "Index entire checkout");
+  say("start-index", indexMode === "refresh" ? "Update index"
+    : selectedFolders.size ? `Index selected folders (${selectedFolders.size})` : "Index entire checkout");
 }
 
 async function browseFolders(folder = "", offset = 0) {
@@ -232,9 +307,9 @@ async function browseFolders(folder = "", offset = 0) {
   byId("more-folders").hidden = true;
   say("index-status", "Loading folders...");
   try {
-    const page = await api(`${base}/local-folders`, request.signal, {
-      local_path: byId("checkout").value.trim(), folder, offset,
-    }, true);
+    const refreshing = indexMode === "refresh";
+    const page = await api(`${refreshing ? repoPath() : base}/local-folders`, request.signal,
+      refreshing ? { folder, offset } : { local_path: byId("checkout").value.trim(), folder, offset }, true);
     if (request.signal.aborted) return;
     currentFolder = folder;
     nextFolderOffset = page.next_offset;
@@ -252,6 +327,9 @@ async function browseFolders(folder = "", offset = 0) {
       check.type = "checkbox";
       check.value = path;
       check.checked = selectedFolders.has(path);
+      if (refreshing && state.repo.scan_folders.length) {
+        check.disabled = !state.repo.scan_folders.some((scope) => path === scope || path.startsWith(`${scope}/`));
+      }
       check.onchange = () => {
         if (check.checked && selectedFolders.size >= 100) {
           check.checked = false;
@@ -290,20 +368,39 @@ byId("more-folders").onclick = () => browseFolders(currentFolder, nextFolderOffs
 byId("index-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   folderRequest?.abort();
+  const refreshing = indexMode === "refresh";
+  const repository = state.repository;
+  const folders = [...new Set([...selectedFolders, ...(refreshing ? pathLines("refresh-folders") : [])])];
+  const files = refreshing ? [...new Set(pathLines("refresh-files"))] : [];
+  if (refreshing && !folders.length && !files.length) {
+    say("index-status", "Enter a Java file path or select one or more folders.");
+    return;
+  }
   byId("index-controls").disabled = true;
-  say("index-status", "Starting scan...");
+  indexActionPending = true;
+  renderIndexActions();
+  say("index-status", refreshing ? "Starting partial refresh..." : "Starting scan...");
   try {
-    const repo = await api(base, undefined, {
-      local_path: byId("checkout").value.trim(), folders: [...selectedFolders],
-    }, true);
-    await api(`${base}/${repo.repository_id}/scans`, undefined, {}, true);
-    await selectRepository(repo.repository_id);
-    await loadRepositories();
-    say("index-status", "Scan queued. Follow its status in the Repository section.");
+    if (refreshing) {
+      await api(`${base}/${encodeURIComponent(repository)}/scans`, undefined, { folders, files }, true);
+      if (state.repository === repository) {
+        scanPending = true;
+        await selectRepository(repository);
+        say("index-status", "Refresh requested. Follow its status in the Repository section.");
+      }
+    } else {
+      const repo = await api(base, undefined, { local_path: byId("checkout").value.trim(), folders }, true);
+      await api(`${base}/${repo.repository_id}/scans`, undefined, {}, true);
+      await selectRepository(repo.repository_id);
+      await loadRepositories();
+      say("index-status", "Scan queued. Follow its status in the Repository section.");
+    }
   } catch (error) {
     say("index-status", errorText(error));
   } finally {
     byId("index-controls").disabled = false;
+    indexActionPending = false;
+    renderIndexActions();
   }
 });
 
@@ -421,6 +518,8 @@ async function openSymbol(id, view = "callers") {
   viewRequest?.abort();
   const request = symbolRequest = new AbortController();
   state.symbol = id;
+  state.symbolFile = null;
+  byId("use-symbol-file").hidden = true;
   state.dependencies = null;
   byId("details").hidden = true;
   say("symbol-status", "Loading symbol...");
@@ -433,6 +532,8 @@ async function openSymbol(id, view = "callers") {
   try {
     const symbol = await api(scoped(url), request.signal);
     if (request.signal.aborted) return;
+    state.symbolFile = symbol.file_path;
+    byId("use-symbol-file").hidden = !state.symbolFile;
     say("symbol-status", "");
     say("kind", symbol.kind.toLowerCase());
     say("qualified", symbol.qualified_name);
