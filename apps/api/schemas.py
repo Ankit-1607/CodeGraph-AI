@@ -199,6 +199,7 @@ class TransitiveResponse(BaseModel):
     depth: int
     relationships: list[RelationshipOut]
     truncated: bool
+    focus_reference_status_counts: dict[str, int] | None = None
 
 
 class PathResponse(BaseModel):

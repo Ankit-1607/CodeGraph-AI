@@ -67,6 +67,20 @@ button:is(:hover, [aria-pressed="true"], [aria-current="true"]):not(:disabled) {
 #scan-progress, #snapshot { overflow-wrap: anywhere; }
 .tag { color: var(--accent); font-size: .85rem; margin-bottom: 0; }
 .symbol-name { font-weight: 650; overflow-wrap: anywhere; }
+.graph-scroll { overflow: auto; max-height: 24rem; border: 1px solid var(--border); border-radius: .4rem; }
+.graph-scroll svg { display: block; }
+.call-node rect { fill: var(--surface); stroke: var(--border); }
+.call-focus rect, .call-node:is(:hover, :focus-visible) rect { fill: var(--tint); stroke: var(--accent); stroke-width: 2; }
+.call-node text { fill: var(--ink); font: 12px system-ui, sans-serif; pointer-events: none; }
+.call-node .call-node-note { fill: var(--muted); font-size: 11px; }
+.call-edge-hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; }
+.call-line { fill: none; stroke: var(--accent); stroke-width: 1.5; pointer-events: none; }
+.call-edges a:is(:hover, :focus-visible) .call-line { stroke-width: 3; }
+.call-arrowhead { fill: var(--accent); }
+.call-list-item { border: 1px solid var(--border); border-radius: .4rem; padding: .5rem; overflow-wrap: anywhere; }
+.call-list-item p { margin: .15rem 0; }
+#relationships[hidden], #call-controls[hidden] { display: none; }
+#call-site-pair { overflow-wrap: anywhere; }
 dl { display: grid; grid-template-columns: auto 1fr; gap: .3rem .75rem; }
 dt { color: var(--muted); }
 dd { margin: 0; overflow-wrap: anywhere; }

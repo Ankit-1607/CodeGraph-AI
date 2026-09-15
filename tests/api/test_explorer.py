@@ -73,6 +73,39 @@ def test_symbol_suggestions_start_with_types_and_match_inside_names(
     assert client.get(url, params={**revision, "q": "%"}).json() == []
 
 
+def test_call_neighborhood_preserves_direction_locations_and_expands_with_a_limit(
+    client: TestClient, scanned_fixture: ScanSummary,
+) -> None:
+    url = f"{BASE}/{scanned_fixture.repository_id}/symbols"
+    payment, = [
+        item for item in client.get(url, params={"q": "processPayment(Order)"}).json()["items"]
+        if item["qualified_name"].endswith("PaymentService.processPayment(Order)")
+    ]
+    params = {
+        "revision_id": str(scanned_fixture.revision_id), "direction": "INCOMING", "edge_types": "CALLS",
+        "include_focus_coverage": True,
+    }
+    path = f"{url}/{payment['symbol_id']}/transitive"
+    direct = client.get(path, params={**params, "depth": 1, "limit": 24}).json()
+    call = next(edge for edge in direct["relationships"] if "OrderService.processOrder(" in edge["source"]["qualified_name"])
+    assert call["target"]["symbol_id"] == payment["symbol_id"]
+    assert call["site_file_path"].endswith("/OrderService.java")
+    assert call["site_start_line"] == 22 and call["depth"] == 1
+    expanded = client.get(path, params={**params, "depth": 2, "limit": 24}).json()
+    assert any(
+        edge["source"]["qualified_name"].startswith("com.example.controller.OrderController.submit(")
+        and edge["target"]["symbol_id"] == call["source"]["symbol_id"] and edge["depth"] == 2
+        for edge in expanded["relationships"]
+    )
+    limited = client.get(path, params={**params, "depth": 2, "limit": 1}).json()
+    assert limited["truncated"] and len(limited["relationships"]) == 1
+    outgoing = client.get(f"{url}/{call['source']['symbol_id']}/transitive", params={
+        **params, "direction": "OUTGOING", "depth": 1,
+    }).json()
+    assert outgoing["focus_reference_status_counts"]["EXTERNAL"] >= 1
+    assert call["edge_id"] in {edge["edge_id"] for edge in outgoing["relationships"]}
+
+
 def test_local_folder_browser_enforces_policy_and_scope(client: TestClient, monkeypatch) -> None:
     browse = f"{BASE}/local-folders"
     monkeypatch.setenv("ALLOW_LOCAL_REPOSITORY_PATHS", "false")

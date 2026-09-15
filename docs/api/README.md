@@ -56,7 +56,7 @@ contains a rebuilt dependency graph and does not claim to represent a single Git
 | `GET` | `/repositories/{id}/symbols/{symbol_id}` | `symbol_id` may be a stable symbol id or a symbol-version id |
 | `GET` | `…/symbols/{symbol_id}/source` | stored source, `context_lines ≤ 50` |
 | `GET` | `…/symbols/{symbol_id}/dependencies` | `callers`, `callees` (CALLS), `dependencies`, `dependents` (dependency policy), `reference_status_counts`, `edge_policy` |
-| `GET` | `…/symbols/{symbol_id}/transitive` | `direction=OUTGOING|INCOMING`, `depth ≤ 6`, `edge_types`, `limit ≤ 500`, `truncated` |
+| `GET` | `…/symbols/{symbol_id}/transitive` | `direction=OUTGOING|INCOMING`, `depth ≤ 6`, `edge_types`, `limit ≤ 500`, `truncated`; `include_focus_coverage=true` adds status counts for references recorded on the selected symbol (not the entire neighborhood) |
 | `GET` | `…/symbols/{symbol_id}/path?to={symbol_id}` | shortest dependency path |
 | `GET` | `…/symbols/{symbol_id}/impact` | `depth ≤ 6`; `direct` / `transitive` affected symbols with the introducing edge and path; disclaimer |
 

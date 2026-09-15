@@ -130,6 +130,7 @@ def get_transitive(
     depth: int = Query(default=2, ge=1, le=6),
     edge_types: list[EdgeType] | None = Query(default=None),
     limit: int = Query(default=200, ge=1, le=500),
+    include_focus_coverage: bool = False,
 ) -> TransitiveResponse:
     svc = GraphService(session)
     revision = svc.revision(repository_id, revision_id)
@@ -141,14 +142,18 @@ def get_transitive(
         edge_types=frozenset(edge_types) if edge_types else None,
         limit=limit,
     )
+    target = svc.node(revision, symbol_id)
     return TransitiveResponse(
         repository_id=repository_id,
         revision_id=revision.id,
-        target=SymbolOut.from_node(svc.node(revision, symbol_id)),
+        target=SymbolOut.from_node(target),
         direction=direction,
         depth=depth,
         relationships=[RelationshipOut.from_relationship(r) for r in rels],
         truncated=truncated,
+        focus_reference_status_counts=(
+            svc.reference_status_counts(revision, target.symbol_version_id) if include_focus_coverage else None
+        ),
     )
 
 

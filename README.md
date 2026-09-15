@@ -117,6 +117,15 @@ Once the fixture scan completes, search for `processPayment`. Open **PaymentServ
 with `String`, then select **OrderService.processOrder** under **Callers**. **Callees** lists
 outgoing resolved calls; **Impact** lists known code that could be affected by a change.
 
+In **Callers** or **Callees**, the graph starts one hop from the selected symbol. Arrows
+point from caller to callee. Select a node to refocus, or select an arrow to inspect its
+call-site locations and stored source. **Expand one level** goes up to three hops, with a
+limit of 24 recorded calls per neighborhood; the explorer flags truncated results.
+Switch to **List** for the same endpoints and call sites in a keyboard-friendly view.
+The graph only shows resolved internal calls. Direct self-calls at the focus are omitted.
+For types, edges attach to the actual calling or called members, and calls within the
+selected type are omitted.
+
 Focus the search box to open the suggestions dropdown. Name search matches anywhere in the
 name, ignoring case (for example, `yment` matches `processPayment`). Click a suggestion or
 use the arrow keys and Enter to open it. Press Escape to close the dropdown, or submit the

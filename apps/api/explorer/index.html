@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CodeGraph AI | Repository explorer</title>
-  <link rel="stylesheet" href="/explorer-assets/styles.css?v=3">
-  <script type="module" src="/explorer-assets/explorer.js?v=3"></script>
+  <link rel="stylesheet" href="/explorer-assets/styles.css?v=6">
+  <script type="module" src="/explorer-assets/explorer.js?v=4"></script>
 </head>
 <body>
   <header><h1>CodeGraph AI</h1><p>Java repository explorer</p></header>
@@ -110,14 +110,29 @@
           </details>
           <h3>Relationships</h3>
           <div id="views" class="controls" role="group" aria-label="Relationship views">
-            <button type="button" data-view="callers" aria-pressed="true">Callers</button>
-            <button type="button" data-view="callees" aria-pressed="false">Callees</button>
+            <button type="button" data-view="callers" aria-pressed="true">Callers: What calls this?</button>
+            <button type="button" data-view="callees" aria-pressed="false">Callees: What does this call?</button>
             <button type="button" data-view="impact" aria-pressed="false">Impact</button>
           </div>
           <p id="view-description"></p>
+          <div id="call-controls" class="controls">
+            <div class="controls" role="group" aria-label="Call neighborhood display">
+              <button type="button" id="graph-mode" aria-pressed="true">Graph</button>
+              <button type="button" id="list-mode" aria-pressed="false">List</button>
+            </div>
+            <button type="button" id="expand-calls" disabled>Expand one level</button>
+          </div>
           <p id="coverage"></p>
           <p id="relationship-status" role="status"></p>
+          <div id="call-graph" class="graph-scroll" hidden></div>
           <ul id="relationships" class="items"></ul>
+          <section id="call-sites" aria-labelledby="call-site-title" hidden>
+            <h4 id="call-site-title" tabindex="-1">Call sites</h4>
+            <p id="call-site-pair"></p>
+            <ul id="call-site-options" class="items"></ul>
+            <p id="call-site-status" role="status"></p>
+            <pre id="call-site-source" hidden></pre>
+          </section>
         </div>
       </section>
     </div>

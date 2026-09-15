@@ -1,3 +1,5 @@
+import { callNeighborhood, renderCallGraph } from "./dependency-graph.js?v=1";
+
 const byId = (id) => document.getElementById(id);
 const say = (id, text) => {
   const element = byId(id);
@@ -6,8 +8,12 @@ const say = (id, text) => {
 const base = "/api/v1/repositories";
 const pageSize = 25;
 const repositoryPageSize = 100;
+const callLimit = 24;
+const maxCallDepth = 3;
 const state = { repository: "", revision: null, symbol: null, view: "callers", search: null };
 let repoRequest, snapshotRequest, searchRequest, symbolRequest, viewRequest, refreshTimer;
+let siteRequest;
+let callMode = "graph", callDepth = 1, callData;
 let scanPending = false;
 let folderRequest, currentFolder = "", nextFolderOffset = null;
 let indexMode = "new", indexActionPending = false;
@@ -89,6 +95,7 @@ function clearExplorer() {
   searchRequest?.abort();
   symbolRequest?.abort();
   viewRequest?.abort();
+  closeCallSites();
   state.search = null;
   state.symbol = null;
   state.symbolFile = null;
@@ -516,11 +523,12 @@ async function find(append = false) {
 async function openSymbol(id, view = "callers") {
   symbolRequest?.abort();
   viewRequest?.abort();
+  closeCallSites();
   const request = symbolRequest = new AbortController();
   state.symbol = id;
   state.symbolFile = null;
   byId("use-symbol-file").hidden = true;
-  state.dependencies = null;
+  callDepth = 1;
   byId("details").hidden = true;
   say("symbol-status", "Loading symbol...");
   byId("symbol-title").focus();
@@ -558,15 +566,111 @@ async function openSymbol(id, view = "callers") {
 }
 
 const descriptions = {
-  callers: "Direct calls into this symbol: code the scanner found calling it.",
-  callees: "Direct calls made by this symbol: other code it calls.",
+  callers: "Follow incoming calls to find the code that calls this symbol.",
+  callees: "Follow outgoing calls to find the code this symbol calls.",
   impact: "Code that could be affected by a change, up to three dependency steps away. This does not predict runtime failures.",
 };
+
+function closeCallSites() {
+  siteRequest?.abort();
+  byId("call-sites").hidden = true;
+}
+
+function buttonFor(label, onClick) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+function showCallSites(pair) {
+  closeCallSites();
+  byId("call-sites").hidden = false;
+  say("call-site-pair", `${pair.source.qualified_name} calls ${pair.target.qualified_name}`);
+  byId("call-site-source").hidden = true;
+  const list = byId("call-site-options");
+  list.replaceChildren();
+  const locations = pair.sites.filter((site) => site.site_file_path && site.site_start_line != null);
+  for (const site of locations) {
+    const row = document.createElement("li");
+    row.append(buttonFor(range(site.site_file_path, site.site_start_line, site.site_end_line), () => openCallSite(site)));
+    list.append(row);
+  }
+  say("call-site-status", locations.length === pair.sites.length ? "" : "Some recorded calls have no stored location.");
+  byId("call-site-title").focus();
+  if (locations.length === 1) openCallSite(locations[0]);
+}
+
+async function openCallSite(site) {
+  siteRequest?.abort();
+  const request = siteRequest = new AbortController();
+  const source = byId("call-site-source");
+  source.hidden = true;
+  const location = range(site.site_file_path, site.site_start_line, site.site_end_line);
+  say("call-site-status", `Loading ${location}…`);
+  try {
+    const url = `${repoPath()}/symbols/${encodeURIComponent(site.source.symbol_id)}/source`;
+    const data = await api(scoped(url, { context_lines: 3 }), request.signal);
+    if (request.signal.aborted) return;
+    if (!data.content || data.file_path !== site.site_file_path
+      || data.start_line > site.site_start_line || data.end_line < site.site_start_line) {
+      say("call-site-status", `${location} — source excerpt unavailable.`);
+      return;
+    }
+    const lines = data.content.split("\n");
+    const start = Math.max(data.start_line, site.site_start_line - 3);
+    const end = Math.min(data.end_line, site.site_start_line + 3);
+    const excerpt = lines.slice(start - data.start_line, end - data.start_line + 1).map((line, index) => {
+      const number = start + index;
+      return `${number === site.site_start_line ? ">" : " "} ${number} | ${line}`;
+    });
+    say("call-site-source", excerpt.join("\n"));
+    source.hidden = false;
+    say("call-site-status", location);
+  } catch (error) {
+    if (!request.signal.aborted) say("call-site-status", `${location} — ${error.status === 404
+      ? "source excerpt unavailable." : errorText(error)}`);
+  }
+}
+
+function renderCalls() {
+  const graph = byId("call-graph");
+  const list = byId("relationships");
+  byId("graph-mode").setAttribute("aria-pressed", String(callMode === "graph"));
+  byId("list-mode").setAttribute("aria-pressed", String(callMode === "list"));
+  graph.hidden = !callData || callMode !== "graph";
+  list.hidden = callMode !== "list";
+  if (!callData) return;
+  const { target, model, incoming } = callData;
+  const focus = (id) => openSymbol(id, state.view);
+  if (callMode === "graph") {
+    renderCallGraph(graph, model, target, incoming, focus, showCallSites);
+    graph.scrollLeft = incoming ? graph.scrollWidth : 0;
+  } else {
+    list.replaceChildren();
+    for (const pair of model.pairs) {
+      const row = document.createElement("li");
+      row.className = "call-list-item";
+      const direction = document.createElement("p");
+      direction.textContent = `Calls → · ${pair.depth} hop${pair.depth === 1 ? "" : "s"} from focus`;
+      row.append(buttonFor(`Caller: ${pair.source.qualified_name}`, () => focus(pair.source.symbol_id)), direction,
+        buttonFor(`Callee: ${pair.target.qualified_name}`, () => focus(pair.target.symbol_id)),
+        buttonFor(`Inspect call sites (${pair.sites.length})`, () => showCallSites(pair)));
+      list.append(row);
+    }
+  }
+}
 
 async function showView(view) {
   viewRequest?.abort();
   const request = viewRequest = new AbortController();
   state.view = view;
+  closeCallSites();
+  callData = undefined;
+  byId("call-graph").hidden = true;
+  byId("call-controls").hidden = view === "impact";
+  byId("expand-calls").disabled = true;
   for (const button of byId("views").querySelectorAll("button")) {
     button.setAttribute("aria-pressed", String(button.dataset.view === view));
   }
@@ -574,6 +678,7 @@ async function showView(view) {
   say("coverage", "");
   say("relationship-status", "Loading relationships...");
   byId("relationships").replaceChildren();
+  byId("relationships").hidden = view !== "impact";
   const url = `${repoPath()}/symbols/${encodeURIComponent(state.symbol)}`;
   try {
     if (view === "impact") {
@@ -589,24 +694,32 @@ async function showView(view) {
         : data.direct.length + data.transitive.length ? "" : "No affected symbols found in the resolved graph.");
       return;
     }
-    const data = state.dependencies || await api(scoped(`${url}/dependencies`), request.signal);
+    const incoming = view === "callers";
+    const data = await api(scoped(`${url}/transitive`, {
+      direction: incoming ? "INCOMING" : "OUTGOING", depth: callDepth, limit: callLimit, edge_types: "CALLS",
+      include_focus_coverage: true,
+    }), request.signal);
     if (request.signal.aborted) return;
-    state.dependencies = data;
-    const outside = data.reference_status_counts.EXTERNAL || 0;
-    const unresolved = data.unresolved_reference_count;
-    const limits = [
-      unresolved && `${unresolved} unresolved or ambiguous references`,
-      outside && `${outside} external references`,
-    ].filter(Boolean).join("; ");
-    say("coverage", (limits ? `This symbol has ${limits}; they are not shown as edges. ` : "")
-      + (view === "callers" ? "Unresolved calls elsewhere cannot be attributed to this symbol." : "Only resolved calls within the repository are listed."));
-    for (const edge of data[view]) {
-      const symbol = view === "callers" ? edge.source : edge.target;
-      entry("relationships", symbol, edge.site_file_path
-        ? `Call site · ${range(edge.site_file_path, edge.site_start_line, edge.site_end_line)}`
-        : range(symbol.file_path, symbol.start_line, symbol.end_line), view);
-    }
-    say("relationship-status", data[view].length ? "" : `No resolved ${view} found in this snapshot.`);
+    const model = callNeighborhood(data.target, data.relationships, incoming);
+    callData = { target: data.target, model, incoming };
+    renderCalls();
+    const type = ["CLASS", "INTERFACE", "ENUM"].includes(data.target.kind);
+    const counts = data.focus_reference_status_counts || {};
+    const unknown = (counts.UNRESOLVED || 0) + (counts.AMBIGUOUS || 0);
+    const omitted = [unknown && `${unknown} unresolved or ambiguous`, counts.EXTERNAL && `${counts.EXTERNAL} external`]
+      .filter(Boolean).join("; ");
+    say("coverage", "An arrow points from caller to callee. Select it to inspect one or more call sites. "
+      + "Unresolved, ambiguous, and external calls are not shown. "
+      + (omitted ? `References recorded on the selected symbol: ${omitted}. ` : "")
+      + (type ? "A type’s calls are shown through its members; calls within the selected type are omitted."
+        : "Direct self-calls at the focus are omitted."));
+    const truncated = data.truncated ? ` Results limited to ${callLimit} recorded calls. Focus a neighbor to explore further.` : "";
+    const maxDepth = callDepth === maxCallDepth ? " Maximum depth reached; focus a neighbor to continue." : "";
+    say("relationship-status", model.pairs.length
+      ? `${model.pairs.length} caller–callee pairs within ${callDepth} hop${callDepth === 1 ? "" : "s"}.${truncated}${maxDepth}`
+      : `No resolved ${view} found in this neighborhood. This does not rule out unresolved calls.${truncated}`);
+    byId("expand-calls").disabled = data.truncated || callDepth >= maxCallDepth
+      || !model.pairs.some((pair) => pair.depth === callDepth);
   } catch (error) {
     if (!request.signal.aborted) say("relationship-status", errorText(error));
   }
@@ -655,6 +768,23 @@ byId("search").addEventListener("submit", (event) => {
 });
 byId("more").addEventListener("click", () => find(true));
 for (const button of byId("views").querySelectorAll("button")) {
-  button.addEventListener("click", () => showView(button.dataset.view));
+  button.addEventListener("click", () => {
+    callDepth = 1;
+    showView(button.dataset.view);
+  });
 }
+for (const mode of ["graph", "list"]) {
+  byId(`${mode}-mode`).addEventListener("click", () => {
+    if (callMode === mode) return;
+    callMode = mode;
+    closeCallSites();
+    renderCalls();
+  });
+}
+byId("expand-calls").addEventListener("click", () => {
+  if (callDepth < maxCallDepth) {
+    callDepth += 1;
+    showView(state.view);
+  }
+});
 loadRepositories();

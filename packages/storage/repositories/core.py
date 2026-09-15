@@ -438,12 +438,15 @@ class ReferenceStore:
             .order_by(SymbolReferenceRow.start_line)
         ).all()
 
-    def status_counts(self, revision_id: uuid.UUID) -> dict[str, int]:
-        rows = self.s.execute(
-            select(SymbolReferenceRow.resolution_status, func.count())
-            .where(SymbolReferenceRow.revision_id == revision_id)
-            .group_by(SymbolReferenceRow.resolution_status)
+    def status_counts(
+        self, revision_id: uuid.UUID, *, source_symbol_version_id: uuid.UUID | None = None,
+    ) -> dict[str, int]:
+        stmt = select(SymbolReferenceRow.resolution_status, func.count()).where(
+            SymbolReferenceRow.revision_id == revision_id
         )
+        if source_symbol_version_id is not None:
+            stmt = stmt.where(SymbolReferenceRow.source_symbol_version_id == source_symbol_version_id)
+        rows = self.s.execute(stmt.group_by(SymbolReferenceRow.resolution_status))
         return dict(rows.all())
 
     def by_ids(self, ids: Iterable[uuid.UUID]) -> dict[uuid.UUID, SymbolReferenceRow]:
