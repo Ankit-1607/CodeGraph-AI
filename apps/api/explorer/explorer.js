@@ -426,7 +426,7 @@ function clearSuggestions() {
   say("suggestion-status", "");
 }
 
-function addSuggestion(label, choose) {
+function addSuggestion(label) {
   const list = byId("suggestions");
   const row = document.createElement("li");
   row.id = `suggestion-${list.children.length}`;
@@ -434,7 +434,11 @@ function addSuggestion(label, choose) {
   row.setAttribute("aria-selected", "false");
   row.textContent = label;
   row.addEventListener("mousedown", (event) => event.preventDefault());
-  row.addEventListener("click", choose);
+  row.addEventListener("click", () => {
+    byId("query").value = label;
+    clearSuggestions();
+    say("suggestion-status", "Suggestion selected. Press Search to run the query.");
+  });
   list.append(row);
   list.hidden = false;
   byId("query").setAttribute("aria-expanded", "true");
@@ -447,10 +451,7 @@ function queueSuggestions() {
   if (byId("mode").value === "phrase") {
     const matches = starterQueries.filter((text) => text.includes(query.toLowerCase()));
     if (matches.length) say("suggestion-status", "Example feature searches");
-    for (const text of matches) addSuggestion(text, () => {
-      byId("query").value = text;
-      find();
-    });
+    for (const text of matches) addSuggestion(text);
     return;
   }
   if (query.length === 1) {
@@ -465,9 +466,9 @@ function queueSuggestions() {
       const items = await api(scoped(`${repoPath()}/symbols/suggestions`, options), request.signal);
       if (request.signal.aborted) return;
       say("suggestion-status", items.length
-        ? (query ? "Matching symbols · Select one to open it, or press Enter for all results." : "Suggested symbols")
+        ? (query ? "Matching symbols · Select one to fill the search box." : "Suggested symbols")
         : (query ? "No symbol suggestions." : "No symbols available to suggest."));
-      for (const symbol of items) addSuggestion(symbol.qualified_name, () => openSymbol(symbol.symbol_id));
+      for (const symbol of items) addSuggestion(symbol.qualified_name);
     } catch (error) {
       if (!request.signal.aborted) say("suggestion-status", `Suggestions unavailable. ${errorText(error)}`);
     } finally {
@@ -760,6 +761,8 @@ byId("query").addEventListener("keydown", (event) => {
   } else if (event.key === "Enter" && activeSuggestion >= 0) {
     event.preventDefault();
     options[activeSuggestion].click();
+  } else if (event.key === "Enter") {
+    event.preventDefault();
   }
 });
 byId("search").addEventListener("submit", (event) => {

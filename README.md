@@ -128,8 +128,8 @@ selected type are omitted.
 
 Focus the search box to open the suggestions dropdown. Name search matches anywhere in the
 name, ignoring case (for example, `yment` matches `processPayment`). Click a suggestion or
-use the arrow keys and Enter to open it. Press Escape to close the dropdown, or submit the
-query without selecting a suggestion to see all matches. **Feature description** shows example
+use the arrow keys and Enter to fill the search box. Press **Search** to see results, then
+choose a result to open it. Press Escape to close the dropdown. **Feature description** shows example
 queries and accepts free text for ranked retrieval; try `process an order payment`.
 There is no LLM requirement. Keep `LLM_ENABLED=false` and `EMBEDDING_PROVIDER=hashing` for
 offline use. Source shown in the explorer comes from the stored snapshot, not arbitrary
