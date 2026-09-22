@@ -733,6 +733,12 @@ byId("repository").addEventListener("change", (event) => {
 });
 byId("refresh").addEventListener("click", loadRepositories);
 byId("mode").addEventListener("change", () => {
+  searchRequest?.abort();
+  state.search = null;
+  byId("query").value = "";
+  byId("results").replaceChildren();
+  byId("more").hidden = true;
+  say("search-status", "Search the active snapshot.");
   byId("query").placeholder = byId("mode").value === "phrase" ? "e.g. process an order payment" : "e.g. processPayment";
   queueSuggestions();
 });
