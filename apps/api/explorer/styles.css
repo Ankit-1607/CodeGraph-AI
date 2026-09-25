@@ -31,6 +31,7 @@ main > .surface + .surface { margin-top: 1rem; }
 .workspace { display: grid; grid-template-columns: minmax(16rem, 1fr) minmax(0, 2fr); gap: 1rem; margin-top: 1rem; }
 .controls { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
 fieldset { display: grid; gap: .45rem; border: 0; padding: 0; margin: 0; min-width: 0; }
+.query-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .45rem; }
 .query-field { position: relative; min-width: 0; }
 #query { width: 100%; }
 #suggestions {
@@ -81,6 +82,11 @@ button:is(:hover, [aria-pressed="true"], [aria-current="true"]):not(:disabled) {
 .call-list-item p { margin: .15rem 0; }
 #relationships[hidden], #call-controls[hidden] { display: none; }
 #call-site-pair { overflow-wrap: anywhere; }
+.ask-panel { margin-top: 1rem; border-top: 1px solid var(--border); padding-top: .75rem; }
+#ask-form { display: grid; gap: .45rem; margin-top: .75rem; }
+#ask-submit { justify-self: start; }
+#ask-result { overflow-wrap: anywhere; }
+#ask-result a { color: var(--accent); margin-right: .5rem; }
 dl { display: grid; grid-template-columns: auto 1fr; gap: .3rem .75rem; }
 dt { color: var(--muted); }
 dd { margin: 0; overflow-wrap: anywhere; }

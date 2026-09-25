@@ -141,6 +141,20 @@ deployments need repository-scoped authorization.
 
 ### Ask the first question
 
+In the explorer, open a symbol and expand **Ask about this**. Pick a starter or type a
+question, then press **Ask**. The request uses the selected repository, snapshot, and
+symbol. The panel separates AI interpretation from indexed evidence; a citation does
+not prove a claim. Select an evidence link to inspect the source, call, or finding behind
+it. Missing or withheld evidence is listed under **Limitations**.
+
+To try this offline, restart the server with `LLM_ENABLED=true`, `LLM_PROVIDER=fake`,
+and `LLM_SOURCE_POLICY=METADATA_ONLY`. The fake provider demonstrates evidence and
+navigation without calling an external model. Search and the graph still work when
+reasoning is disabled. Configure providers and credentials only on the server; don't
+switch a hosted provider to `SOURCE_ALLOWED` unless you explicitly want to share source.
+
+The REST API remains available:
+
 ```bash
 REPO=<repository_id from the scan output>
 # find a symbol

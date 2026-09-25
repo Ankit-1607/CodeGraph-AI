@@ -1,4 +1,5 @@
 import { callNeighborhood, renderCallGraph } from "./dependency-graph.js?v=1";
+import { setupAsk } from "./ask.js?v=1";
 
 const byId = (id) => document.getElementById(id);
 const say = (id, text) => {
@@ -21,6 +22,26 @@ let suggestionTimer, suggestionRequest;
 let activeSuggestion = -1;
 const selectedFolders = new Set();
 const starterQueries = ["process an order payment", "load a customer record", "generate a report"];
+const resetAsk = setupAsk({
+  scope: () => state.revision && state.symbol && !byId("details").hidden
+    ? { path: repoPath(), revision: state.revision, symbol: state.symbol } : null,
+  openEvidence: async (item) => {
+    const id = item.symbol_version_id;
+    const revision = state.revision;
+    const isCall = item.data?.relationship === "CALLS";
+    await openSymbol(id, isCall ? "callees" : "callers");
+    if (isCall && state.symbol === id && state.revision === revision && !byId("details").hidden) {
+      showCallSites({
+        source: { qualified_name: item.data.source },
+        target: { qualified_name: item.data.target },
+        sites: [{
+          source: { symbol_id: id }, site_file_path: item.file_path,
+          site_start_line: item.start_line, site_end_line: item.end_line,
+        }],
+      });
+    }
+  },
+});
 
 async function api(path, signal, body, showError = false, method = body ? "POST" : "GET") {
   const response = await fetch(path, {
@@ -96,6 +117,7 @@ function clearExplorer() {
   symbolRequest?.abort();
   viewRequest?.abort();
   closeCallSites();
+  resetAsk();
   state.search = null;
   state.symbol = null;
   state.symbolFile = null;
@@ -525,6 +547,7 @@ async function openSymbol(id, view = "callers") {
   symbolRequest?.abort();
   viewRequest?.abort();
   closeCallSites();
+  resetAsk();
   const request = symbolRequest = new AbortController();
   state.symbol = id;
   state.symbolFile = null;
@@ -546,6 +569,7 @@ async function openSymbol(id, view = "callers") {
     say("symbol-status", "");
     say("kind", symbol.kind.toLowerCase());
     say("qualified", symbol.qualified_name);
+    say("ask-context", `Question context: ${symbol.qualified_name} in the selected snapshot.`);
     say("signature", symbol.signature || "No separate signature");
     say("location", range(symbol.file_path, symbol.start_line, symbol.end_line));
     byId("details").hidden = false;

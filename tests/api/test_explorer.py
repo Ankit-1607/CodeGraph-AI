@@ -29,6 +29,36 @@ def test_explorer_shell_and_assets_keep_existing_api_auth(client: TestClient, mo
     assert client.get("/docs").status_code == 200
 
 
+def test_explorer_question_uses_snapshot_and_links_to_stored_evidence(
+    client: TestClient, scanned_fixture: ScanSummary, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = f"{BASE}/{scanned_fixture.repository_id}"
+    revision = str(scanned_fixture.revision_id)
+    payment, = client.get(f"{url}/symbols", params={"q": "PaymentService.processPayment(Order)"}).json()["items"]
+    payload = {
+        "revision_id": revision, "target_symbol_id": payment["symbol_id"],
+        "question": "What does this method do?", "include_evidence_packet": True,
+    }
+    disabled = client.post(f"{url}/questions", json=payload)
+    assert disabled.status_code == 503 and disabled.json()["error"]["code"] == "LLM_DISABLED"
+    assert client.get(f"{url}/symbols/{payment['symbol_id']}/dependencies").status_code == 200
+    monkeypatch.setenv("LLM_ENABLED", "true")
+    monkeypatch.setenv("LLM_PROVIDER", "fake")
+    monkeypatch.setenv("LLM_SOURCE_POLICY", "METADATA_ONLY")
+    get_settings.cache_clear()
+    response = client.post(f"{url}/questions", json=payload)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["revision_id"] == revision and body["model_metadata"]["provider"] == "fake"
+    assert body["evidence_packet"]["target"]["symbol_version_id"] == payment["symbol_version_id"]
+    assert all(section["kind"] == "INTERPRETATION" for section in body["answer"]["sections"])
+    cited = {ident for section in body["answer"]["sections"] for ident in section["evidence_ids"]}
+    reference = next(ref for ref in body["evidence_references"]
+                     if ref["evidence_id"] in cited and ref["symbol_version_id"])
+    source = client.get(f"{url}/symbols/{reference['symbol_version_id']}/source", params={"revision_id": revision})
+    assert source.status_code == 200 and source.json()["content"]
+
+
 def test_explorer_fixture_workflow_api_contract(client: TestClient, scanned_fixture: ScanSummary) -> None:
     repositories = client.get("/api/v1/repositories").json()
     repo = next(row for row in repositories if row["name"] == scanned_fixture.repository_name)

@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CodeGraph AI | Repository explorer</title>
-  <link rel="stylesheet" href="/explorer-assets/styles.css?v=6">
-  <script type="module" src="/explorer-assets/explorer.js?v=6"></script>
+  <link rel="stylesheet" href="/explorer-assets/styles.css?v=8">
+  <script type="module" src="/explorer-assets/explorer.js?v=7"></script>
 </head>
 <body>
   <header><h1>CodeGraph AI</h1><p>Java repository explorer</p></header>
@@ -78,14 +78,16 @@
               <option value="phrase">Feature description</option>
             </select>
             <label for="query">Search query</label>
-            <div class="query-field">
-              <input id="query" name="query" type="search" placeholder="e.g. processPayment" maxlength="256"
-                     autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false"
-                     aria-controls="suggestions" required>
-              <ul id="suggestions" role="listbox" aria-label="Search suggestions" hidden></ul>
-              <span id="suggestion-status" class="visually-hidden" role="status"></span>
+            <div class="query-controls">
+              <div class="query-field">
+                <input id="query" name="query" type="search" placeholder="e.g. processPayment" maxlength="256"
+                       autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false"
+                       aria-controls="suggestions" required>
+                <ul id="suggestions" role="listbox" aria-label="Search suggestions" hidden></ul>
+                <span id="suggestion-status" class="visually-hidden" role="status"></span>
+              </div>
+              <button type="submit">Search</button>
             </div>
-            <button type="submit">Search</button>
           </fieldset>
         </form>
         <p id="search-status" role="status">Select a repository with an active snapshot.</p>
@@ -133,6 +135,23 @@
             <p id="call-site-status" role="status"></p>
             <pre id="call-site-source" hidden></pre>
           </section>
+          <details class="ask-panel">
+            <summary>Ask about this</summary>
+            <p id="ask-context"></p>
+            <p>Questions go to the server's configured reasoning provider. Avoid entering sensitive text.</p>
+            <div id="ask-starters" class="controls" role="group" aria-label="Starter questions">
+              <button type="button">What does this method do?</button>
+              <button type="button">Why does it call this service?</button>
+              <button type="button">What might be affected if I change it?</button>
+            </div>
+            <form id="ask-form">
+              <label for="ask-question">Question about this symbol</label>
+              <textarea id="ask-question" maxlength="2000" rows="3" required></textarea>
+              <button id="ask-submit" type="submit">Ask</button>
+            </form>
+            <p id="ask-status" role="status"></p>
+            <div id="ask-result"></div>
+          </details>
         </div>
       </section>
     </div>
