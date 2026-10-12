@@ -147,11 +147,46 @@ symbol. The panel separates AI interpretation from indexed evidence; a citation 
 not prove a claim. Select an evidence link to inspect the source, call, or finding behind
 it. Missing or withheld evidence is listed under **Limitations**.
 
-To try this offline, restart the server with `LLM_ENABLED=true`, `LLM_PROVIDER=fake`,
-and `LLM_SOURCE_POLICY=METADATA_ONLY`. The fake provider demonstrates evidence and
-navigation without calling an external model. Search and the graph still work when
-reasoning is disabled. Configure providers and credentials only on the server; don't
-switch a hosted provider to `SOURCE_ALLOWED` unless you explicitly want to share source.
+#### Choose a reasoning provider
+
+From the application directory, copy `reasoning.example.xml` to `reasoning.local.xml`
+(`Copy-Item reasoning.example.xml reasoning.local.xml` in PowerShell). Replace the
+`<reasoning>` element with **one** of these examples and restart the API:
+
+```xml
+<reasoning enabled="true" provider="fake" />
+<reasoning enabled="true" provider="openai" model="gpt-4.1-mini" apiKeyEnv="OPENAI_API_KEY" />
+<reasoning enabled="true" provider="anthropic" model="claude-sonnet-4-6" apiKeyEnv="ANTHROPIC_API_KEY" />
+<reasoning enabled="true" provider="gemini" model="gemini-2.5-flash" apiKeyEnv="GEMINI_API_KEY" />
+<reasoning enabled="true" provider="ollama" model="qwen2.5:7b" baseUrl="http://127.0.0.1:11434" />
+```
+
+For hosted providers, set the named variable in the API process environment or in
+the private `.env` next to the app (for example, `ANTHROPIC_API_KEY=your-key`).
+The XML contains the variable **name**, never the key, and neither file should be
+shared. Pick a model your account can use that supports structured JSON output.
+For Ollama, run Ollama locally and pull the configured model first
+(`ollama pull qwen2.5:7b`). Ollama accepts only a loopback address; run the API
+directly on the same host. There is no automatic fallback to a hosted provider.
+
+The default `sourcePolicy="METADATA_ONLY"` sends the question and indexed context
+such as names and relationships, but not indexed source snippets. Add
+`sourcePolicy="SOURCE_ALLOWED"` only if you intend to send bounded source snippets
+to the configured model. Don't paste sensitive data into a hosted question.
+`sourcePolicy="DISABLED"` or `enabled="false"` turns reasoning off without
+affecting search or the dependency graph. The fake provider works offline.
+
+Without XML, legacy `LLM_ENABLED`, `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, and
+`LLM_SOURCE_POLICY` still work. XML takes precedence for provider selection, model,
+endpoint, key and source policy as a group. To use another XML path, set
+`CODEGRAPH_REASONING_CONFIG` in the API process environment. The XML API key is
+for reasoning only and doesn't change embedding settings.
+
+For a containerized API with a hosted provider or `fake`, use Docker Compose 2.24+
+and run `docker compose -f docker-compose.yml -f docker-compose.reasoning.yml --profile app up -d --build`.
+The override mounts `reasoning.local.xml` read-only and passes keys from `.env`
+to the API. Recreate the API after changing the XML or `.env` (use the same
+command with `--force-recreate api`).
 
 The REST API remains available:
 
@@ -165,9 +200,6 @@ curl "localhost:8000/api/v1/repositories/$REPO/symbols/<symbol_id>/dependencies"
 curl -X POST "localhost:8000/api/v1/repositories/$REPO/symbols/<symbol_id>/explanations/dependencies" \
      -H 'content-type: application/json' -d '{"include_evidence_packet": true}'
 ```
-
-Set `LLM_PROVIDER=fake` for a fully offline, deterministic provider that still produces grounded,
-schema-valid answers from the evidence packet.
 
 ### Verify a scan without an LLM (PowerShell)
 

@@ -57,7 +57,7 @@ export function setupAsk({ scope, openEvidence }) {
       if (controller.signal.aborted) return;
       if (!response.ok) {
         status.textContent = response.status === 503
-          ? "Reasoning is disabled. To try it offline, set LLM_ENABLED=true and LLM_PROVIDER=fake on the server and restart it."
+          ? 'Reasoning is disabled. To try it offline, set enabled="true" and provider="fake" in reasoning.local.xml on the server and restart it.'
           : response.status === 429 ? "Too many questions. Wait a moment and try again."
           : `Reasoning is unavailable (HTTP ${response.status}). Check the server’s provider configuration and try again.`;
         return;

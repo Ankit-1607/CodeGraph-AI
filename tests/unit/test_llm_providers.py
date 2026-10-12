@@ -21,6 +21,7 @@ from packages.llm.interfaces import (
 )
 from packages.llm.providers.factory import build_provider
 from packages.llm.providers.fake import FakeLLMProvider
+from packages.llm.providers.model_provider import ModelProvider
 from packages.llm.providers.openai_provider import OpenAIProvider
 
 
@@ -165,3 +166,47 @@ def test_fake_provider_scripting() -> None:
     assert asyncio.run(provider.generate_structured(_request())).output == {"a": 1}
     with pytest.raises(LLMRateLimitError):
         asyncio.run(provider.generate_structured(_request()))
+
+
+@pytest.mark.parametrize(("name", "url", "auth", "body", "schema_path"), [
+    ("anthropic", "https://api.anthropic.com/v1/messages", "x-api-key", {
+        "stop_reason": "end_turn", "content": [{"type": "text", "text": '{"summary":"ok"}'}],
+    }, ("output_config", "format", "schema")),
+    ("gemini", "https://generativelanguage.googleapis.com/v1beta/models/m:generateContent", "x-goog-api-key", {
+        "candidates": [{"finishReason": "STOP", "content": {"parts": [
+            {"thought": True, "text": "not output"}, {"text": '{"summary":"ok"}'},
+        ]}}],
+    }, ("generationConfig", "responseJsonSchema")),
+    ("ollama", "http://127.0.0.1:11434/api/chat", None, {
+        "done": True, "done_reason": "stop", "message": {"content": '{"summary":"ok"}'},
+    }, ("format",)),
+])
+def test_native_providers_request_structured_output(name, url, auth, body, schema_path) -> None:  # noqa: ANN001
+    request = _request()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert str(req.url) == url
+        if auth:
+            assert req.headers[auth] == "test-key"
+        else:
+            assert "test-key" not in str(req.headers)
+        payload = json.loads(req.content)
+        assert '"user"' in req.content.decode() and '"sys"' in req.content.decode()
+        for part in schema_path:
+            payload = payload[part]
+        assert payload == request.response_schema
+        return httpx.Response(200, json=body)
+
+    provider = ModelProvider(name, model="m", api_key="test-key", transport=httpx.MockTransport(handler))
+    result = asyncio.run(provider.generate_structured(request))
+    assert result.output == {"summary": "ok"} and result.provider == name
+
+
+def test_ollama_rejects_remote_endpoint_and_truncated_output() -> None:
+    with pytest.raises(LLMConfigurationError, match="loopback"):
+        ModelProvider("ollama", model="m", base_url="http://example.org:11434")
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={
+        "done": True, "done_reason": "length", "message": {"content": "{}"},
+    }))
+    with pytest.raises(LLMInvalidOutputError, match="did not complete"):
+        asyncio.run(ModelProvider("ollama", model="m", transport=transport).generate_structured(_request()))

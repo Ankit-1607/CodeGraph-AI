@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import os
+import re
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from xml.etree import ElementTree
 
-from pydantic import Field, SecretStr
+from dotenv import dotenv_values
+from pydantic import Field, SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from packages.core.exceptions import ConfigurationError
 
 
 class AppEnv(StrEnum):
@@ -51,9 +57,10 @@ class Settings(BaseSettings):
     java_resolver_max_source_bytes: int = Field(default=134_217_728, gt=0)
 
     llm_enabled: bool = False
-    llm_provider: str | None = None  # "openai" | "fake"
+    llm_provider: str | None = None
     llm_model: str | None = None
     llm_api_key: SecretStr | None = None
+    reasoning_api_key: SecretStr | None = None
     llm_base_url: str | None = None  # OpenAI-compatible endpoint override (local models)
     llm_timeout_seconds: float = Field(default=60.0, gt=0)
     llm_max_output_tokens: int = Field(default=2000, gt=0)
@@ -81,6 +88,8 @@ class Settings(BaseSettings):
         """Settings suitable for logging: secrets and credentials are masked."""
         data = self.model_dump()
         data["llm_api_key"] = "***" if self.llm_api_key else None
+        data["reasoning_api_key"] = "***" if self.reasoning_api_key else None
+        data["llm_base_url"] = "<configured>" if self.llm_base_url else None
         data["api_keys"] = "***" if self.api_keys else None
         data["database_url"] = _mask_url_credentials(self.database_url)
         data["redis_url"] = _mask_url_credentials(self.redis_url)
@@ -97,4 +106,49 @@ def _mask_url_credentials(url: str) -> str:
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    explicit = os.environ.get("CODEGRAPH_REASONING_CONFIG")
+    path = Path(explicit or "reasoning.local.xml")
+    if not explicit and not path.exists():
+        return Settings()
+    try:
+        return Settings(**_reasoning_settings(path))
+    except ValidationError:
+        raise ConfigurationError("Invalid server settings. Check reasoning XML and environment settings.") from None
+
+
+def _reasoning_settings(path: Path) -> dict[str, str]:
+    try:
+        with path.open("rb") as file:
+            raw = file.read(8193)
+        text = raw.decode("utf-8-sig")
+        if len(raw) > 8192 or "\0" in text or re.search(r"<!\s*(?:DOCTYPE|ENTITY)", text, re.I):
+            raise ConfigurationError("Reasoning XML must be UTF-8, at most 8 KiB, and contain no DTD or entities.")
+        root = ElementTree.fromstring(text)  # noqa: S314 - DTD/entity declarations rejected above
+    except (OSError, UnicodeError, ElementTree.ParseError):
+        raise ConfigurationError("Could not read reasoning XML. Check its path, permissions and XML syntax.") from None
+    options = {
+        "enabled": "llm_enabled", "provider": "llm_provider", "model": "llm_model",
+        "baseUrl": "llm_base_url", "sourcePolicy": "llm_source_policy",
+    }
+    if (
+        root.tag != "reasoning" or len(root) or (root.text or "").strip()
+        or root.attrib.keys() - (options.keys() | {"apiKeyEnv"})
+    ):
+        raise ConfigurationError("Reasoning XML must be a single <reasoning> element with supported attributes.")
+    # Do not inherit a stale provider endpoint, key, or source opt-in from a different configuration.
+    values = {
+        "llm_enabled": "false", "llm_provider": "", "llm_model": "", "llm_base_url": "",
+        "llm_source_policy": SourcePolicy.METADATA_ONLY, "reasoning_api_key": "",
+    }
+    values.update({options[key]: value.strip() for key, value in root.attrib.items() if key in options})
+    if values["llm_base_url"] and values["llm_provider"].lower() not in {"ollama", "copilot"}:
+        raise ConfigurationError("baseUrl in reasoning XML is only supported for local reasoning bridges or Ollama.")
+    key_name = root.get("apiKeyEnv")
+    if key_name is not None:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_name):
+            raise ConfigurationError("apiKeyEnv must name an environment variable, not contain an API key.")
+        key = os.environ.get(key_name)
+        values["reasoning_api_key"] = key if key is not None else dotenv_values(
+            ".env", interpolate=False
+        ).get(key_name) or ""
+    return values

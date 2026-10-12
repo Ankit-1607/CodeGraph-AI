@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -46,7 +47,7 @@ class OpenAIProvider:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         if not api_key:
-            raise LLMConfigurationError("LLM_API_KEY is required for the openai provider")
+            raise LLMConfigurationError("Set apiKeyEnv or LLM_API_KEY for the OpenAI provider.")
         if not model:
             raise LLMConfigurationError("LLM_MODEL is required for the openai provider")
         self.model = model
@@ -77,55 +78,59 @@ class OpenAIProvider:
         }
 
     async def generate_structured(self, request: LLMRequest) -> LLMResult:
-        payload = self._payload(request)
-        started = time.perf_counter()
-        attempt = 0
-        async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport) as client:
-            while True:
-                try:
-                    response = await client.post(f"{self._base_url}/responses", headers=self._headers, json=payload)
-                except httpx.TimeoutException as exc:
-                    error: Exception = LLMTimeoutError("provider request timed out")
-                    error.__cause__ = exc
-                except httpx.HTTPError as exc:
-                    error = LLMProviderError(f"provider transport error: {type(exc).__name__}")
-                    error.__cause__ = exc
-                else:
-                    error = _classify_status(response)
-                    if error is None:
-                        result = _parse(response.json(), self.model)
-                        result.latency_ms = int((time.perf_counter() - started) * 1000)
-                        result.retries = attempt
-                        return result
-                if not getattr(error, "retryable", False) or attempt >= self._max_retries:
-                    raise error
-                delay = _RETRY_BACKOFF_SECONDS[min(attempt, len(_RETRY_BACKOFF_SECONDS) - 1)]
-                logger.warning("llm.retry", extra={"attempt": attempt + 1, "code": getattr(error, "code", "")})
-                await asyncio.sleep(delay)
-                attempt += 1
+        return await post_structured(
+            f"{self._base_url}/responses", self._headers, self._payload(request), lambda body: _parse(body, self.model),
+            timeout=self._timeout, retries=self._max_retries, transport=self._transport,
+        )
+
+
+async def post_structured(
+    url: str, headers: dict[str, str], payload: dict[str, Any], parse: Callable[[dict[str, Any]], LLMResult],
+    *, timeout: float, retries: int, transport: httpx.AsyncBaseTransport | None = None, trust_env: bool = True,
+) -> LLMResult:
+    started = time.perf_counter()
+    async with httpx.AsyncClient(timeout=timeout, transport=transport, trust_env=trust_env) as client:
+        for attempt in range(retries + 1):
+            try:
+                response = await client.post(url, headers=headers, json=payload)
+            except httpx.TimeoutException:
+                error: Exception = LLMTimeoutError("provider request timed out")
+            except httpx.HTTPError as exc:
+                error = LLMProviderError(f"provider transport error: {type(exc).__name__}")
+            else:
+                error = _classify_status(response)
+                if error is None:
+                    try:
+                        body = response.json()
+                        if not isinstance(body, dict):
+                            raise TypeError
+                        result = parse(body)
+                    except (ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
+                        raise LLMInvalidOutputError("provider returned an invalid structured response") from exc
+                    result.latency_ms = int((time.perf_counter() - started) * 1000)
+                    result.retries = attempt
+                    return result
+            if not getattr(error, "retryable", False) or attempt == retries:
+                raise error
+            delay = _RETRY_BACKOFF_SECONDS[min(attempt, len(_RETRY_BACKOFF_SECONDS) - 1)]
+            logger.warning("llm.retry", extra={"attempt": attempt + 1, "code": getattr(error, "code", "")})
+            await asyncio.sleep(delay)
+    raise LLMConfigurationError("provider retry count must be non-negative")
 
 
 def _classify_status(response: httpx.Response):  # noqa: ANN202
     status = response.status_code
     if status < 300:
         return None
-    detail = _safe_error_message(response)
     if status in (401, 403):
         return LLMAuthError("provider rejected credentials")
     if status == 429:
         return LLMRateLimitError("provider rate limit")
     if status in (400, 404, 422):
-        return LLMInvalidOutputError(f"provider rejected request: {detail}")
+        return LLMInvalidOutputError(f"provider rejected the request (HTTP {status}); check model and endpoint")
     if status >= 500:
         return LLMProviderError(f"provider error {status}")
     return LLMProviderError(f"unexpected provider status {status}")
-
-
-def _safe_error_message(response: httpx.Response) -> str:
-    try:
-        return str(response.json().get("error", {}).get("message", ""))[:300]
-    except (ValueError, AttributeError):
-        return ""
 
 
 def _parse(body: dict[str, Any], model: str) -> LLMResult:
@@ -139,18 +144,8 @@ def _parse(body: dict[str, Any], model: str) -> LLMResult:
             if content.get("type") == "output_text":
                 text_parts.append(content.get("text", ""))
     if body.get("status") == "incomplete":
-        raise LLMInvalidOutputError(
-            f"incomplete response: {body.get('incomplete_details', {}).get('reason', 'unknown')}"
-        )
-    raw = "".join(text_parts).strip()
-    if not raw:
-        raise LLMInvalidOutputError("provider returned no text output")
-    try:
-        output = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise LLMInvalidOutputError("provider output is not valid JSON") from exc
-    if not isinstance(output, dict):
-        raise LLMInvalidOutputError("provider output is not a JSON object")
+        raise LLMInvalidOutputError("provider did not complete the response")
+    output = parse_json_object("".join(text_parts))
     usage = body.get("usage") or {}
     return LLMResult(
         output=output,
@@ -160,3 +155,16 @@ def _parse(body: dict[str, Any], model: str) -> LLMResult:
         output_tokens=usage.get("output_tokens"),
         provider_request_id=body.get("id"),
     )
+
+
+def parse_json_object(text: str) -> dict[str, Any]:
+    raw = text.strip()
+    if not raw:
+        raise LLMInvalidOutputError("provider returned no text output")
+    try:
+        output = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise LLMInvalidOutputError("provider output is not valid JSON") from exc
+    if not isinstance(output, dict):
+        raise LLMInvalidOutputError("provider output is not a JSON object")
+    return output

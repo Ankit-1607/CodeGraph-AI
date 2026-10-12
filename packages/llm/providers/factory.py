@@ -1,9 +1,20 @@
 from __future__ import annotations
 
+from typing import TypedDict
+
 from packages.core.config import Settings, SourcePolicy
 from packages.llm.interfaces import LLMConfigurationError, LLMDisabledError, LLMProvider
 from packages.llm.providers.fake import FakeLLMProvider
+from packages.llm.providers.model_provider import ModelProvider
 from packages.llm.providers.openai_provider import OpenAIProvider
+
+
+class _ProviderOptions(TypedDict):
+    api_key: str
+    model: str
+    base_url: str | None
+    timeout_seconds: float
+    max_retries: int
 
 
 def build_provider(settings: Settings) -> LLMProvider:
@@ -12,12 +23,18 @@ def build_provider(settings: Settings) -> LLMProvider:
     name = (settings.llm_provider or "").lower()
     if name == "fake":
         return FakeLLMProvider(model=settings.llm_model or "fake-model")
+    key = settings.reasoning_api_key
+    if key is None and name == "openai":
+        key = settings.llm_api_key
+    options: _ProviderOptions = {
+        "api_key": key.get_secret_value() if key is not None else "",
+        "model": settings.llm_model or "",
+        "base_url": settings.llm_base_url,
+        "timeout_seconds": settings.llm_timeout_seconds,
+        "max_retries": settings.llm_max_retries,
+    }
     if name == "openai":
-        return OpenAIProvider(
-            api_key=settings.llm_api_key.get_secret_value() if settings.llm_api_key else "",
-            model=settings.llm_model or "",
-            base_url=settings.llm_base_url,
-            timeout_seconds=settings.llm_timeout_seconds,
-            max_retries=settings.llm_max_retries,
-        )
-    raise LLMConfigurationError(f"unknown LLM provider {settings.llm_provider!r}")
+        return OpenAIProvider(**options)
+    if name in ("anthropic", "gemini", "ollama"):
+        return ModelProvider(name, **options)
+    raise LLMConfigurationError("Unknown reasoning provider; check the server configuration.")
