@@ -188,6 +188,44 @@ The override mounts `reasoning.local.xml` read-only and passes keys from `.env`
 to the API. Recreate the API after changing the XML or `.env` (use the same
 command with `--force-recreate api`).
 
+#### Use your VS Code Copilot sign-in
+
+The optional bridge lets you ask from the browser using a model available to your
+signed-in VS Code Copilot account. It doesn't open a coding-agent session,
+read editor files, execute tools, or reuse a GitHub PAT. Copilot may process
+prompts remotely; the same source policy applies.
+
+1. Open the bundled extension in a local desktop Extension Development Host
+   (PowerShell from the app directory):
+   `code --extensionDevelopmentPath "$((Resolve-Path .\vscode-bridge).Path)"`.
+   Use VS Code 1.95 or later with Copilot access.
+2. In that window, run **CodeGraph AI: Start Copilot Bridge** from the Command
+   Palette. Approve access and choose a model. Keep the window open.
+3. Run **CodeGraph AI: Copy Copilot Bridge Token**. Set the copied value as
+   `CODEGRAPH_COPILOT_TOKEN` in the API's process environment or private `.env`.
+   This is a random, per-launch local credential, not a Copilot API key. Clear
+   the clipboard after pasting if you use clipboard history.
+4. Set the XML below and restart the API bound to `127.0.0.1` on the same host.
+   Open the explorer and use **Ask about this** as usual.
+
+```xml
+<reasoning enabled="true" provider="copilot" apiKeyEnv="CODEGRAPH_COPILOT_TOKEN" />
+```
+
+The bridge listens on `127.0.0.1:8769` and is supported with the direct local API,
+not the Compose app profile or a shared deployment. Restarting the bridge rotates
+the token; copy it again and restart the API. To cut off access, run
+**CodeGraph AI: Stop Copilot Bridge** or close the Extension Development Host.
+The Anthropic adapter uses an API key; it does not reuse a Claude Code login.
+Antigravity sign-in is not supported.
+
+To rerun the offline checks from the application directory:
+
+```powershell
+uv run pytest tests\unit\test_config.py tests\unit\test_llm_providers.py tests\integration\test_llm_dependency_explanation.py tests\api\test_explorer.py
+npm --prefix vscode-bridge test
+```
+
 The REST API remains available:
 
 ```bash

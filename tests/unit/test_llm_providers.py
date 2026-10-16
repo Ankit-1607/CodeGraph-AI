@@ -19,6 +19,7 @@ from packages.llm.interfaces import (
     LLMTimeoutError,
     TaskType,
 )
+from packages.llm.providers.copilot_provider import CopilotProvider
 from packages.llm.providers.factory import build_provider
 from packages.llm.providers.fake import FakeLLMProvider
 from packages.llm.providers.model_provider import ModelProvider
@@ -210,3 +211,33 @@ def test_ollama_rejects_remote_endpoint_and_truncated_output() -> None:
     }))
     with pytest.raises(LLMInvalidOutputError, match="did not complete"):
         asyncio.run(ModelProvider("ollama", model="m", transport=transport).generate_structured(_request()))
+
+
+def test_copilot_bridge_sends_only_prompt_and_schema() -> None:
+    request = _request()
+    request.max_output_tokens = 100
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert str(req.url) == "http://127.0.0.1:8769/generate"
+        assert req.headers["authorization"] == "Bearer local-token"
+        assert json.loads(req.content) == {
+            "instruction": "sys", "prompt": "user", "schema": {"type": "object"}, "maxOutputTokens": 100,
+        }
+        return httpx.Response(200, json={"model": "mock", "text": '{"summary":"ok"}'})
+
+    result = asyncio.run(CopilotProvider(
+        api_key="local-token", timeout_seconds=1, transport=httpx.MockTransport(handler),
+    ).generate_structured(request))
+    assert result.output == {"summary": "ok"} and result.provider == "copilot"
+
+
+def test_copilot_stale_token_and_unavailable_bridge_are_actionable() -> None:
+    assert isinstance(build_provider(Settings(
+        _env_file=None, llm_enabled=True, llm_provider="copilot", reasoning_api_key="local-token",
+    )), CopilotProvider)
+    for status, error, message in [(401, LLMAuthError, "restart the API"), (503, LLMProviderError, "sign-in")]:
+        transport = httpx.MockTransport(lambda _, status=status: httpx.Response(status, text="sensitive payload"))
+        with pytest.raises(error, match=message):
+            asyncio.run(CopilotProvider(
+                api_key="local-token", timeout_seconds=1, transport=transport,
+            ).generate_structured(_request()))

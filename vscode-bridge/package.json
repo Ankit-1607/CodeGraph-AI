@@ -1,0 +1,19 @@
+{
+  "name": "codegraph-copilot-bridge",
+  "displayName": "CodeGraph AI Copilot Bridge",
+  "description": "Connect the local CodeGraph AI explorer to a Copilot model in VS Code.",
+  "publisher": "codegraph-local",
+  "version": "0.1.0",
+  "private": true,
+  "engines": { "vscode": "^1.95.0" },
+  "extensionKind": ["ui"],
+  "main": "./extension.cjs",
+  "contributes": {
+    "commands": [
+      { "command": "codegraph.startBridge", "title": "CodeGraph AI: Start Copilot Bridge" },
+      { "command": "codegraph.copyBridgeToken", "title": "CodeGraph AI: Copy Copilot Bridge Token" },
+      { "command": "codegraph.stopBridge", "title": "CodeGraph AI: Stop Copilot Bridge" }
+    ]
+  },
+  "scripts": { "test": "node --test bridge.test.cjs" }
+}

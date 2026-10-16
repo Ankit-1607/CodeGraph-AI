@@ -4,6 +4,7 @@ from typing import TypedDict
 
 from packages.core.config import Settings, SourcePolicy
 from packages.llm.interfaces import LLMConfigurationError, LLMDisabledError, LLMProvider
+from packages.llm.providers.copilot_provider import CopilotProvider
 from packages.llm.providers.fake import FakeLLMProvider
 from packages.llm.providers.model_provider import ModelProvider
 from packages.llm.providers.openai_provider import OpenAIProvider
@@ -37,4 +38,8 @@ def build_provider(settings: Settings) -> LLMProvider:
         return OpenAIProvider(**options)
     if name in ("anthropic", "gemini", "ollama"):
         return ModelProvider(name, **options)
+    if name == "copilot":
+        return CopilotProvider(
+            api_key=options["api_key"], base_url=settings.llm_base_url, timeout_seconds=settings.llm_timeout_seconds,
+        )
     raise LLMConfigurationError("Unknown reasoning provider; check the server configuration.")

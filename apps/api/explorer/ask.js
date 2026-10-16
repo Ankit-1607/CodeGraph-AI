@@ -56,9 +56,15 @@ export function setupAsk({ scope, openEvidence }) {
       });
       if (controller.signal.aborted) return;
       if (!response.ok) {
+        const error = response.headers.get("content-type")?.includes("application/json")
+          ? (await response.json())?.error : null;
+        if (controller.signal.aborted) return;
         status.textContent = response.status === 503
           ? 'Reasoning is disabled. To try it offline, set enabled="true" and provider="fake" in reasoning.local.xml on the server and restart it.'
-          : response.status === 429 ? "Too many questions. Wait a moment and try again."
+          : response.status === 429 || error?.code === "LLM_RATE_LIMITED" ? "Too many questions. Wait a moment and try again."
+          : error?.code === "LLM_INVALID_OUTPUT" ? "The model returned an invalid answer. Try again or choose another model."
+          : ["LLM_CONFIGURATION_ERROR", "LLM_AUTH_ERROR", "LLM_PROVIDER_ERROR", "LLM_TIMEOUT"].includes(error?.code)
+            ? error.message
           : `Reasoning is unavailable (HTTP ${response.status}). Check the server’s provider configuration and try again.`;
         return;
       }
