@@ -159,7 +159,17 @@ From the application directory, copy `reasoning.example.xml` to `reasoning.local
 <reasoning enabled="true" provider="anthropic" model="claude-sonnet-4-6" apiKeyEnv="ANTHROPIC_API_KEY" />
 <reasoning enabled="true" provider="gemini" model="gemini-2.5-flash" apiKeyEnv="GEMINI_API_KEY" />
 <reasoning enabled="true" provider="ollama" model="qwen2.5:7b" baseUrl="http://127.0.0.1:11434" />
+<reasoning enabled="true" provider="copilot" apiKeyEnv="CODEGRAPH_COPILOT_TOKEN" />
 ```
+
+| XML attribute | Accepted values and defaults |
+| --- | --- |
+| `enabled` | `true` or `false`. Defaults to `false`. |
+| `provider` | `fake` (offline demo), `openai`, `anthropic` (Claude API), `gemini`, `ollama`, or `copilot` (VS Code bridge). |
+| `model` | Required for OpenAI, Anthropic, Gemini, and Ollama. Use an exact model ID available to your account or installed in Ollama. Optional for `fake`; omit for Copilot and choose a model in VS Code. |
+| `apiKeyEnv` | Name of a server-side variable. Recommended: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `CODEGRAPH_COPILOT_TOKEN`, respectively. Omit for Ollama and `fake`. |
+| `baseUrl` | Optional for Ollama (default `http://127.0.0.1:11434`) and Copilot (default `http://127.0.0.1:8769`) only. Use a loopback HTTP address with an explicit port and no path or credentials. The hosted adapters use their official endpoints. |
+| `sourcePolicy` | `METADATA_ONLY` (default), `SOURCE_ALLOWED`, or `DISABLED`. |
 
 For hosted providers, set the named variable in the API process environment or in
 the private `.env` next to the app (for example, `ANTHROPIC_API_KEY=your-key`).
@@ -176,11 +186,15 @@ to the configured model. Don't paste sensitive data into a hosted question.
 `sourcePolicy="DISABLED"` or `enabled="false"` turns reasoning off without
 affecting search or the dependency graph. The fake provider works offline.
 
-Without XML, legacy `LLM_ENABLED`, `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, and
-`LLM_SOURCE_POLICY` still work. XML takes precedence for provider selection, model,
+Without XML, `LLM_ENABLED`, `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, and
+`LLM_SOURCE_POLICY` still work. Use `REASONING_API_KEY` for reasoning credentials;
+OpenAI also accepts the legacy `LLM_API_KEY`. XML takes precedence for provider selection, model,
 endpoint, key and source policy as a group. To use another XML path, set
 `CODEGRAPH_REASONING_CONFIG` in the API process environment. The XML API key is
-for reasoning only and doesn't change embedding settings.
+for reasoning only and doesn't change embedding settings. `LLM_TIMEOUT_SECONDS`,
+`LLM_MAX_OUTPUT_TOKENS`, and `LLM_MAX_RETRIES` are still environment settings, not XML
+attributes. Copilot requests aren't automatically retried, and the VS Code model
+controls its actual output budget.
 
 For a containerized API with a hosted provider or `fake`, use Docker Compose 2.24+
 and run `docker compose -f docker-compose.yml -f docker-compose.reasoning.yml --profile app up -d --build`.

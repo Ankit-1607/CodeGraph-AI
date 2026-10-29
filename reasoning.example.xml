@@ -1,2 +1,22 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Copy to reasoning.local.xml, edit the single <reasoning> element, and restart the API.
+
+  provider    model example (where required)    apiKeyEnv (recommended variable)    default baseUrl
+  fake        not required                     not required                        none (offline demo)
+  openai      gpt-4.1-mini                     OPENAI_API_KEY                       official OpenAI API
+  anthropic   claude-sonnet-4-6                 ANTHROPIC_API_KEY                    official Anthropic API
+  gemini      gemini-2.5-flash                  GEMINI_API_KEY                       official Gemini API
+  ollama      qwen2.5:7b                       not required                        http://127.0.0.1:11434
+  copilot     choose in VS Code                CODEGRAPH_COPILOT_TOKEN              http://127.0.0.1:8769
+
+  enabled: true or false.
+  model: a model ID supported by the selected provider; omit for Copilot.
+  apiKeyEnv: a server-side environment variable NAME, never the key or token itself.
+  baseUrl: optional loopback HTTP override for Ollama or Copilot only.
+  sourcePolicy: METADATA_ONLY (default), SOURCE_ALLOWED (include indexed source), or DISABLED.
+
+  Copilot may process prompts remotely. Its bridge token is not a GitHub PAT.
+  Claude Code and Antigravity sign-ins are not supported.
+-->
 <reasoning enabled="false" provider="fake" sourcePolicy="METADATA_ONLY" />
