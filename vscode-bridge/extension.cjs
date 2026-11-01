@@ -1,9 +1,11 @@
 const vscode = require("vscode");
+const path = require("node:path");
+const { existsSync } = require("node:fs");
+const { startBackend } = require("./backend.cjs");
 const { startBridge } = require("./bridge.cjs");
 
 const PORT = 8769;
-let bridge;
-let starting = false;
+let session;
 
 async function generate(model, instruction, prompt, signal, limit) {
   if (signal.aborted) return { status: 504 };
@@ -37,25 +39,41 @@ async function generate(model, instruction, prompt, signal, limit) {
 }
 
 function deactivate() {
-  bridge?.close();
-  bridge = undefined;
+  session?.abort();
+  session = undefined;
 }
 
 function activate(context) {
+  const output = vscode.window.createOutputChannel("CodeGraph AI");
   context.subscriptions.push(
-    vscode.commands.registerCommand("codegraph.startBridge", async () => {
-      if (bridge || starting) {
-        void vscode.window.showInformationMessage("The CodeGraph Copilot bridge is running or starting.");
+    output,
+    vscode.commands.registerCommand("codegraph.startCopilot", async () => {
+      if (session) {
+        if (session.url) await vscode.env.openExternal(vscode.Uri.parse(session.url));
+        else void vscode.window.showInformationMessage("CodeGraph AI is starting.");
         return;
       }
-      starting = true;
+      if (!vscode.workspace.isTrusted) {
+        void vscode.window.showWarningMessage("Trust the CodeGraph workspace before launching the API.");
+        return;
+      }
+      const root = path.resolve(context.extensionPath, "..");
+      if (!existsSync(path.join(root, "apps", "api", "main.py"))) {
+        void vscode.window.showErrorMessage("Open the bundled extension from the CodeGraph checkout (see README).");
+        return;
+      }
+      const current = new AbortController();
+      session = current;
       try {
         const approved = await vscode.window.showWarningMessage(
           "Allow local CodeGraph AI questions to use your Copilot account? Copilot may process the prompts remotely.",
           { modal: true }, "Continue",
         );
         if (approved !== "Continue") return;
-        const models = await vscode.lm.selectChatModels({ vendor: "copilot" });
+        current.signal.throwIfAborted();
+        const models = await vscode.lm.selectChatModels({ vendor: "copilot" }).then(undefined, () => {
+          throw new Error("VS Code could not access Copilot models. Check your sign-in and extension permissions.");
+        });
         if (!models.length) {
           void vscode.window.showWarningMessage("No Copilot models are available. Sign in and check Copilot access in VS Code.");
           return;
@@ -65,29 +83,40 @@ function activate(context) {
           { placeHolder: "Choose the Copilot model for CodeGraph AI" },
         );
         if (!choice) return;
-        bridge = await startBridge(PORT, (...args) => generate(choice.model, ...args));
-        void vscode.window.showInformationMessage(
-          `CodeGraph Copilot bridge is running on 127.0.0.1:${PORT}. Use “Copy Copilot Bridge Token” to connect.`,
+        current.signal.throwIfAborted();
+        const bridge = await startBridge(PORT, (...args) => generate(choice.model, ...args));
+        if (current.signal.aborted) {
+          bridge.close();
+          return;
+        }
+        current.signal.addEventListener("abort", () => bridge.close(), { once: true });
+        const python = vscode.workspace.getConfiguration("codegraph").get("pythonPath");
+        current.url = await startBackend(
+          root, bridge.token, current.signal, (message) => output.appendLine(message),
+          (error) => {
+            if (session === current) deactivate();
+            void vscode.window.showErrorMessage(error.message);
+          },
+          python,
         );
-      } catch {
-        void vscode.window.showErrorMessage(
-          `Could not start the CodeGraph bridge. Check Copilot permissions and make sure port ${PORT} is free.`,
-        );
+        if (!current.signal.aborted) await vscode.env.openExternal(vscode.Uri.parse(current.url));
+      } catch (error) {
+        if (!current.signal.aborted) {
+          void vscode.window.showErrorMessage(error.code === "EADDRINUSE"
+            ? `Copilot bridge port ${PORT} is already in use. Stop the other bridge before retrying.`
+            : `Could not launch CodeGraph with Copilot: ${error.message}`);
+        }
+        current.url = undefined;
       } finally {
-        starting = false;
+        if (!current.url) {
+          current.abort();
+          if (session === current) session = undefined;
+        }
       }
     }),
-    vscode.commands.registerCommand("codegraph.copyBridgeToken", async () => {
-      if (!bridge) {
-        void vscode.window.showWarningMessage("Start the CodeGraph Copilot bridge first.");
-        return;
-      }
-      await vscode.env.clipboard.writeText(bridge.token);
-      void vscode.window.showInformationMessage("Bridge token copied. Keep it private; it changes each time the bridge starts.");
-    }),
-    vscode.commands.registerCommand("codegraph.stopBridge", () => {
+    vscode.commands.registerCommand("codegraph.stopCopilot", () => {
       deactivate();
-      void vscode.window.showInformationMessage("The CodeGraph Copilot bridge is stopped.");
+      void vscode.window.showInformationMessage("The CodeGraph Copilot session is stopped.");
     }),
   );
 }

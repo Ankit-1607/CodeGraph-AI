@@ -235,7 +235,7 @@ def test_copilot_stale_token_and_unavailable_bridge_are_actionable() -> None:
     assert isinstance(build_provider(Settings(
         _env_file=None, llm_enabled=True, llm_provider="copilot", reasoning_api_key="local-token",
     )), CopilotProvider)
-    for status, error, message in [(401, LLMAuthError, "restart the API"), (503, LLMProviderError, "sign-in")]:
+    for status, error, message in [(401, LLMAuthError, "Restart the CodeGraph"), (503, LLMProviderError, "sign-in")]:
         transport = httpx.MockTransport(lambda _, status=status: httpx.Response(status, text="sensitive payload"))
         with pytest.raises(error, match=message):
             asyncio.run(CopilotProvider(

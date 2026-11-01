@@ -19,7 +19,7 @@ class CopilotProvider:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         if not api_key:
-            raise LLMConfigurationError("Start the CodeGraph bridge in VS Code and set CODEGRAPH_COPILOT_TOKEN.")
+            raise LLMConfigurationError("Use CodeGraph AI: Open with Copilot in VS Code to start a managed session.")
         self._url = loopback_url(base_url or "http://127.0.0.1:8769") + "/generate"
         self._headers = {"Authorization": f"Bearer {api_key}"}
         self._timeout = timeout_seconds
@@ -39,7 +39,7 @@ class CopilotProvider:
             )
         except LLMAuthError:
             raise LLMAuthError(
-                "The VS Code bridge token no longer matches. Copy the current token and restart the API."
+                "The VS Code bridge token no longer matches. Restart the CodeGraph Copilot session in VS Code."
             ) from None
         except LLMProviderError:
             raise LLMProviderError(

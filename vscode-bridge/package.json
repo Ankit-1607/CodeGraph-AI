@@ -10,10 +10,20 @@
   "main": "./extension.cjs",
   "contributes": {
     "commands": [
-      { "command": "codegraph.startBridge", "title": "CodeGraph AI: Start Copilot Bridge" },
-      { "command": "codegraph.copyBridgeToken", "title": "CodeGraph AI: Copy Copilot Bridge Token" },
-      { "command": "codegraph.stopBridge", "title": "CodeGraph AI: Stop Copilot Bridge" }
-    ]
+      { "command": "codegraph.startCopilot", "title": "CodeGraph AI: Open with Copilot" },
+      { "command": "codegraph.stopCopilot", "title": "CodeGraph AI: Stop Copilot Session" }
+    ],
+    "configuration": {
+      "title": "CodeGraph",
+      "properties": {
+        "codegraph.pythonPath": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Optional absolute path to a Python interpreter with CodeGraph dependencies installed. Defaults to the checkout's .venv."
+        }
+      }
+    }
   },
   "scripts": { "test": "node --test bridge.test.cjs" }
 }

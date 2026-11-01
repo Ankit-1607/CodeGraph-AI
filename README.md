@@ -211,25 +211,23 @@ prompts remotely; the same source policy applies.
 
 1. Open the bundled extension in a local desktop Extension Development Host
    (PowerShell from the app directory):
-   `code --extensionDevelopmentPath "$((Resolve-Path .\vscode-bridge).Path)"`.
-   Use VS Code 1.95 or later with Copilot access.
-2. In that window, run **CodeGraph AI: Start Copilot Bridge** from the Command
+   `code --extensionDevelopmentPath "$((Resolve-Path .\vscode-bridge).Path)" .`.
+   Use VS Code 1.95 or later with Copilot access. Complete the Python and database
+   setup in Quick start first. If you already have a Python environment elsewhere,
+   set **CodeGraph: Python Path** to its interpreter.
+2. In that window, run **CodeGraph AI: Open with Copilot** from the Command
    Palette. Approve access and choose a model. Keep the window open.
-3. Run **CodeGraph AI: Copy Copilot Bridge Token**. Set the copied value as
-   `CODEGRAPH_COPILOT_TOKEN` in the API's process environment or private `.env`.
-   This is a random, per-launch local credential, not a Copilot API key. Clear
-   the clipboard after pasting if you use clipboard history.
-4. Set the XML below and restart the API bound to `127.0.0.1` on the same host.
-   Open the explorer and use **Ask about this** as usual.
+3. The extension starts the local bridge and API, then opens
+   <http://127.0.0.1:8767/>. Use **Ask about this**. No token copying, Copilot key,
+   or manual XML edit is needed.
 
-```xml
-<reasoning enabled="true" provider="copilot" apiKeyEnv="CODEGRAPH_COPILOT_TOKEN" />
-```
-
-The bridge listens on `127.0.0.1:8769` and is supported with the direct local API,
-not the Compose app profile or a shared deployment. Restarting the bridge rotates
-the token; copy it again and restart the API. To cut off access, run
-**CodeGraph AI: Stop Copilot Bridge** or close the Extension Development Host.
+The extension passes a fresh token directly to its own API process and uses
+`vscode-bridge/copilot.launch.xml` (`METADATA_ONLY`) instead of `reasoning.local.xml`.
+It uses local hashing embeddings, and the bridge listens on `127.0.0.1:8769`.
+The launcher won't take over another server or port; an existing manual API on
+port 8000 is left alone. Use **CodeGraph AI: Stop Copilot Session** or close the
+Extension Development Host to stop the extension-managed instance. This workflow
+is for local use, not the Compose app profile or a shared deployment.
 The Anthropic adapter uses an API key; it does not reuse a Claude Code login.
 Antigravity sign-in is not supported.
 

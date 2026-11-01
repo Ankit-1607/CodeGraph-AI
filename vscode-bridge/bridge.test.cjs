@@ -1,5 +1,8 @@
 const assert = require("node:assert/strict");
+const http = require("node:http");
+const { once } = require("node:events");
 const test = require("node:test");
+const { startBackend } = require("./backend.cjs");
 const { startBridge } = require("./bridge.cjs");
 
 const payload = {
@@ -45,4 +48,16 @@ test("restarting invalidates the previous bridge token and failures stay sanitiz
   const response = await post(replacement, replacement.token);
   assert.equal(response.status, 502);
   assert.deepEqual(await response.json(), { error: "model_unavailable" });
+});
+
+test("launcher refuses to reuse another server, even when it reports healthy", async (t) => {
+  const existing = http.createServer((_req, res) => res.end("healthy"));
+  existing.listen(8767, "127.0.0.1");
+  await once(existing, "listening");
+  t.after(() => existing.close());
+  await assert.rejects(
+    startBackend(__dirname, "not-a-real-token", new AbortController().signal, () => {}, () => {}, process.execPath),
+    /Port 8767 is already in use/,
+  );
+  assert.equal(existing.listening, true);
 });
