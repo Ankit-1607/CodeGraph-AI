@@ -90,14 +90,14 @@ function activate(context) {
           return;
         }
         current.signal.addEventListener("abort", () => bridge.close(), { once: true });
-        const python = vscode.workspace.getConfiguration("codegraph").get("pythonPath");
+        const settings = vscode.workspace.getConfiguration("codegraph");
         current.url = await startBackend(
           root, bridge.token, current.signal, (message) => output.appendLine(message),
           (error) => {
             if (session === current) deactivate();
             void vscode.window.showErrorMessage(error.message);
           },
-          python,
+          { pythonPath: settings.get("pythonPath"), port: settings.get("apiPort") },
         );
         if (!current.signal.aborted) await vscode.env.openExternal(vscode.Uri.parse(current.url));
       } catch (error) {

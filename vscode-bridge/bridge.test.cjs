@@ -52,12 +52,22 @@ test("restarting invalidates the previous bridge token and failures stay sanitiz
 
 test("launcher refuses to reuse another server, even when it reports healthy", async (t) => {
   const existing = http.createServer((_req, res) => res.end("healthy"));
-  existing.listen(8767, "127.0.0.1");
+  existing.listen(0, "127.0.0.1");
   await once(existing, "listening");
   t.after(() => existing.close());
+  const { port } = existing.address();
   await assert.rejects(
-    startBackend(__dirname, "not-a-real-token", new AbortController().signal, () => {}, () => {}, process.execPath),
-    /Port 8767 is already in use/,
+    startBackend(__dirname, "not-a-real-token", new AbortController().signal, () => {}, () => {}, {
+      pythonPath: process.execPath, port,
+    }),
+    new RegExp(`Port ${port} is already in use`),
   );
   assert.equal(existing.listening, true);
+});
+
+test("launcher rejects an invalid API port before spawning", async () => {
+  await assert.rejects(
+    startBackend(__dirname, "not-a-real-token", new AbortController().signal, () => {}, () => {}, { port: 65536 }),
+    /integer from 1024 to 65535/,
+  );
 });

@@ -4,11 +4,9 @@ const { existsSync } = require("node:fs");
 const path = require("node:path");
 const { setTimeout: sleep } = require("node:timers/promises");
 
-const URL = "http://127.0.0.1:8767";
-
-function health() {
+function health(url) {
   return new Promise((resolve) => {
-    const req = http.get(`${URL}/health`, (res) => {
+    const req = http.get(`${url}/health`, (res) => {
       res.resume();
       resolve({ occupied: true, ready: res.statusCode === 200 });
     });
@@ -17,17 +15,21 @@ function health() {
   });
 }
 
-async function startBackend(root, token, signal, log, onExit, pythonPath) {
+async function startBackend(root, token, signal, log, onExit, { pythonPath, port = 8767 } = {}) {
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    throw new Error("CodeGraph: API Port must be an integer from 1024 to 65535.");
+  }
+  const url = `http://127.0.0.1:${port}`;
   const python = pythonPath || path.join(root, ".venv", ...(process.platform === "win32"
     ? ["Scripts", "python.exe"] : ["bin", "python"]));
   if (!path.isAbsolute(python) || !existsSync(python)) {
     throw new Error("Run uv sync in the CodeGraph checkout or set CodeGraph: Python Path to an existing interpreter.");
   }
-  if ((await health()).occupied) {
-    throw new Error("Port 8767 is already in use. Stop the other app or CodeGraph instance before retrying.");
+  if ((await health(url)).occupied) {
+    throw new Error(`Port ${port} is already in use. Stop the standalone API before launching with Copilot.`);
   }
   signal.throwIfAborted();
-  const child = spawn(python, ["-m", "uvicorn", "apps.api.main:app", "--host", "127.0.0.1", "--port", "8767"], {
+  const child = spawn(python, ["-m", "uvicorn", "apps.api.main:app", "--host", "127.0.0.1", "--port", String(port)], {
     cwd: root,
     env: {
       ...process.env,
@@ -60,12 +62,12 @@ async function startBackend(root, token, signal, log, onExit, pythonPath) {
     while (Date.now() < deadline) {
       signal.throwIfAborted();
       if (failure) throw failure;
-      if ((await health()).ready) {
+      if ((await health(url)).ready) {
         signal.throwIfAborted();
         if (failure) throw failure;
         running = true;
-        log(`CodeGraph API ready at ${URL}.`);
-        return URL;
+        log(`CodeGraph API ready at ${url}.`);
+        return url;
       }
       await sleep(200, undefined, { signal });
     }
