@@ -217,17 +217,16 @@ prompts remotely; the same source policy applies.
    set **CodeGraph: Python Path** to its interpreter.
 2. In that window, run **CodeGraph AI: Open with Copilot** from the Command
    Palette. Approve access and choose a model. Keep the window open.
-3. The extension starts the local bridge and API, then opens
-   <http://127.0.0.1:8767/>. Use **Ask about this**. No token copying, Copilot key,
-   or manual XML edit is needed.
+3. The extension starts the local bridge and API, then opens the correct browser
+   tab. Use **Ask about this** there. No port configuration, token copying, Copilot
+   key, or manual XML edit is needed.
 
 The extension passes a fresh token directly to its own API process and uses
 `vscode-bridge/copilot.launch.xml` (`METADATA_ONLY`) instead of `reasoning.local.xml`.
 It uses local hashing embeddings, and the bridge listens on `127.0.0.1:8769`.
-The launcher uses port 8767 by default. To use port 8000 instead, set
-**CodeGraph: API Port** (`codegraph.apiPort`) to `8000` in VS Code User Settings.
-Wait for any active scans to finish and stop the standalone API bound to that
-port before launching; the extension won't replace a running process.
+The launcher prefers <http://127.0.0.1:8000/> and automatically picks a free local
+port if another process owns it. It doesn't stop or switch an existing standalone
+API, so use the tab opened by the Copilot launcher rather than an older tab.
 Use the same `DATABASE_URL` (including any schema options) to keep the existing
 indexes available. Use **CodeGraph AI: Stop Copilot Session** or close the
 Extension Development Host to stop the extension-managed instance. This workflow

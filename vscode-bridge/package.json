@@ -16,14 +16,6 @@
     "configuration": {
       "title": "CodeGraph",
       "properties": {
-        "codegraph.apiPort": {
-          "type": "integer",
-          "default": 8767,
-          "minimum": 1024,
-          "maximum": 65535,
-          "scope": "application",
-          "description": "Loopback port for the Copilot-managed API. Stop any standalone server already using the port before launching."
-        },
         "codegraph.pythonPath": {
           "type": "string",
           "default": "",

@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const http = require("node:http");
 const { once } = require("node:events");
 const test = require("node:test");
-const { startBackend } = require("./backend.cjs");
+const { choosePort } = require("./backend.cjs");
 const { startBridge } = require("./bridge.cjs");
 
 const payload = {
@@ -50,24 +50,16 @@ test("restarting invalidates the previous bridge token and failures stay sanitiz
   assert.deepEqual(await response.json(), { error: "model_unavailable" });
 });
 
-test("launcher refuses to reuse another server, even when it reports healthy", async (t) => {
+test("launcher prefers its usual port and leaves a running server alone", async (t) => {
   const existing = http.createServer((_req, res) => res.end("healthy"));
   existing.listen(0, "127.0.0.1");
   await once(existing, "listening");
   t.after(() => existing.close());
   const { port } = existing.address();
-  await assert.rejects(
-    startBackend(__dirname, "not-a-real-token", new AbortController().signal, () => {}, () => {}, {
-      pythonPath: process.execPath, port,
-    }),
-    new RegExp(`Port ${port} is already in use`),
-  );
+  const fallback = await choosePort(port);
+  assert.notEqual(fallback, port);
+  assert.ok(fallback > 0);
   assert.equal(existing.listening, true);
-});
-
-test("launcher rejects an invalid API port before spawning", async () => {
-  await assert.rejects(
-    startBackend(__dirname, "not-a-real-token", new AbortController().signal, () => {}, () => {}, { port: 65536 }),
-    /integer from 1024 to 65535/,
-  );
+  await new Promise((resolve) => existing.close(resolve));
+  assert.equal(await choosePort(port), port);
 });

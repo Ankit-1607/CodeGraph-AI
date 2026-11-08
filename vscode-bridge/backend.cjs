@@ -1,6 +1,7 @@
 const http = require("node:http");
 const { spawn } = require("node:child_process");
 const { existsSync } = require("node:fs");
+const net = require("node:net");
 const path = require("node:path");
 const { setTimeout: sleep } = require("node:timers/promises");
 
@@ -8,26 +9,41 @@ function health(url) {
   return new Promise((resolve) => {
     const req = http.get(`${url}/health`, (res) => {
       res.resume();
-      resolve({ occupied: true, ready: res.statusCode === 200 });
+      resolve({ ready: res.statusCode === 200 });
     });
     req.setTimeout(500, () => req.destroy());
-    req.on("error", (error) => resolve({ occupied: error.code !== "ECONNREFUSED", ready: false }));
+    req.on("error", () => resolve({ ready: false }));
   });
 }
 
-async function startBackend(root, token, signal, log, onExit, { pythonPath, port = 8767 } = {}) {
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-    throw new Error("CodeGraph: API Port must be an integer from 1024 to 65535.");
+function freePort(port) {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(port, "127.0.0.1", () => {
+      const selected = probe.address().port;
+      probe.close((error) => error ? reject(error) : resolve(selected));
+    });
+  });
+}
+
+async function choosePort(preferred = 8000) {
+  try {
+    return await freePort(preferred);
+  } catch (error) {
+    if (error.code !== "EADDRINUSE" && error.code !== "EACCES") throw error;
+    return freePort(0);
   }
-  const url = `http://127.0.0.1:${port}`;
+}
+
+async function startBackend(root, token, signal, log, onExit, pythonPath) {
   const python = pythonPath || path.join(root, ".venv", ...(process.platform === "win32"
     ? ["Scripts", "python.exe"] : ["bin", "python"]));
   if (!path.isAbsolute(python) || !existsSync(python)) {
     throw new Error("Run uv sync in the CodeGraph checkout or set CodeGraph: Python Path to an existing interpreter.");
   }
-  if ((await health(url)).occupied) {
-    throw new Error(`Port ${port} is already in use. Stop the standalone API before launching with Copilot.`);
-  }
+  const port = await choosePort();
+  const url = `http://127.0.0.1:${port}`;
   signal.throwIfAborted();
   const child = spawn(python, ["-m", "uvicorn", "apps.api.main:app", "--host", "127.0.0.1", "--port", String(port)], {
     cwd: root,
@@ -78,4 +94,4 @@ async function startBackend(root, token, signal, log, onExit, { pythonPath, port
   }
 }
 
-module.exports = { startBackend };
+module.exports = { startBackend, choosePort };
