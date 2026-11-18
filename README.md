@@ -209,14 +209,15 @@ signed-in VS Code Copilot account. It doesn't open a coding-agent session,
 read editor files, execute tools, or reuse a GitHub PAT. Copilot may process
 prompts remotely; the same source policy applies.
 
-1. Open the bundled extension in a local desktop Extension Development Host
-   (PowerShell from the app directory):
-   `code --extensionDevelopmentPath "$((Resolve-Path .\vscode-bridge).Path)" .`.
-   Use VS Code 1.95 or later with Copilot access. Complete the Python and database
-   setup in Quick start first. If you already have a Python environment elsewhere,
-   set **CodeGraph: Python Path** to its interpreter.
-2. In that window, run **CodeGraph AI: Open with Copilot** from the Command
-   Palette. Approve access and choose a model. Keep the window open.
+1. In desktop VS Code 1.95 or later, open **Extensions → … → Install from VSIX…**
+   and select the CodeGraph AI bridge `.vsix` included with the build. Opening a
+   checkout alone does not install a VS Code extension. If VS Code requests a
+   reload, reload the window.
+2. Open a trusted workspace and run **CodeGraph AI: Open with Copilot** from the
+   Command Palette. The extension uses an open CodeGraph checkout or asks for the
+   CodeGraph installation folder (not the Java repository you want to index).
+   If the installation has no `.venv`, pick an existing interpreter with CodeGraph
+   dependencies in the file dialog. Approve access and choose a model.
 3. The extension starts the local bridge and API, then opens the correct browser
    tab. Use **Ask about this** there. No port configuration, token copying, Copilot
    key, or manual XML edit is needed.
@@ -233,6 +234,13 @@ Extension Development Host to stop the extension-managed instance. This workflow
 is for local use, not the Compose app profile or a shared deployment.
 The Anthropic adapter uses an API key; it does not reuse a Claude Code login.
 Antigravity sign-in is not supported.
+
+**For build maintainers:** Run `npm --prefix vscode-bridge run package` to produce
+the `.vsix` in `vscode-bridge`. Ship it alongside the CodeGraph application files.
+A future installer should provision the Python dependencies into the app's `.venv`
+and configure PostgreSQL. It can offer to install the VSIX with user consent
+(`code --install-extension <path-to-vsix>`), or give users the VS Code menu instructions
+above. The VSIX is the bridge only; it does not bundle the database or the Python app.
 
 To rerun the offline checks from the application directory:
 

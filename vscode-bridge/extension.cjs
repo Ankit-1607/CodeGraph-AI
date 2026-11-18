@@ -1,8 +1,8 @@
 const vscode = require("vscode");
 const path = require("node:path");
-const { existsSync } = require("node:fs");
 const { startBackend } = require("./backend.cjs");
 const { startBridge } = require("./bridge.cjs");
+const { isCheckout, resolvePython } = require("./setup.cjs");
 
 const PORT = 8769;
 let session;
@@ -43,6 +43,41 @@ function deactivate() {
   session = undefined;
 }
 
+async function chooseCheckout(context) {
+  const bundled = path.resolve(context.extensionPath, "..");
+  if (context.extensionMode === vscode.ExtensionMode.Development && isCheckout(bundled)) return bundled;
+  const active = vscode.workspace.workspaceFolders
+    ?.find((folder) => folder.uri.scheme === "file" && isCheckout(folder.uri.fsPath));
+  if (active) return active.uri.fsPath;
+  const previous = context.globalState.get("checkout");
+  if (isCheckout(previous)) return previous;
+  const [folder] = await vscode.window.showOpenDialog({
+    title: "Select the CodeGraph AI installation folder",
+    canSelectFiles: false, canSelectFolders: true, openLabel: "Use CodeGraph Folder",
+  }) ?? [];
+  if (!folder) return;
+  if (folder.scheme !== "file" || !isCheckout(folder.fsPath)) {
+    throw new Error("Choose the local CodeGraph AI application folder, not a repository you want to index.");
+  }
+  return folder.fsPath;
+}
+
+async function choosePython(context, root) {
+  const configured = vscode.workspace.getConfiguration("codegraph").get("pythonPath");
+  const saved = context.globalState.get("pythonPaths") ?? {};
+  const python = resolvePython(root, configured) ?? resolvePython(root, saved[root]) ?? resolvePython(root);
+  if (python) return python;
+  const [file] = await vscode.window.showOpenDialog({
+    title: "Select Python with CodeGraph AI dependencies installed",
+    canSelectFiles: true, canSelectFolders: false, openLabel: "Use Python Interpreter",
+  }) ?? [];
+  if (!file) return;
+  if (file.scheme !== "file" || !resolvePython(root, file.fsPath)) {
+    throw new Error("Choose an existing local Python executable (for example, .venv\\Scripts\\python.exe).");
+  }
+  return file.fsPath;
+}
+
 function activate(context) {
   const output = vscode.window.createOutputChannel("CodeGraph AI");
   context.subscriptions.push(
@@ -57,16 +92,17 @@ function activate(context) {
         void vscode.window.showWarningMessage("Trust the CodeGraph workspace before launching the API.");
         return;
       }
-      const root = path.resolve(context.extensionPath, "..");
-      if (!existsSync(path.join(root, "apps", "api", "main.py"))) {
-        void vscode.window.showErrorMessage("Open the bundled extension from the CodeGraph checkout (see README).");
-        return;
-      }
       const current = new AbortController();
       session = current;
       try {
+        const root = await chooseCheckout(context);
+        if (!root) return;
+        current.signal.throwIfAborted();
+        const python = await choosePython(context, root);
+        if (!python) return;
+        current.signal.throwIfAborted();
         const approved = await vscode.window.showWarningMessage(
-          "Allow local CodeGraph AI questions to use your Copilot account? Copilot may process the prompts remotely.",
+          `Start CodeGraph AI from ${root} using ${python}? Copilot may process your questions remotely.`,
           { modal: true }, "Continue",
         );
         if (approved !== "Continue") return;
@@ -90,7 +126,6 @@ function activate(context) {
           return;
         }
         current.signal.addEventListener("abort", () => bridge.close(), { once: true });
-        const python = vscode.workspace.getConfiguration("codegraph").get("pythonPath");
         current.url = await startBackend(
           root, bridge.token, current.signal, (message) => output.appendLine(message),
           (error) => {
@@ -99,6 +134,11 @@ function activate(context) {
           },
           python,
         );
+        if (!current.signal.aborted) {
+          await context.globalState.update("checkout", root);
+          const saved = context.globalState.get("pythonPaths") ?? {};
+          await context.globalState.update("pythonPaths", { ...saved, [root]: python });
+        }
         if (!current.signal.aborted) await vscode.env.openExternal(vscode.Uri.parse(current.url));
       } catch (error) {
         if (!current.signal.aborted) {

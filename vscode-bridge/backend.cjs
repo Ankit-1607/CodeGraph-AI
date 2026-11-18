@@ -1,9 +1,9 @@
 const http = require("node:http");
 const { spawn } = require("node:child_process");
-const { existsSync } = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
 const { setTimeout: sleep } = require("node:timers/promises");
+const { resolvePython } = require("./setup.cjs");
 
 function health(url) {
   return new Promise((resolve) => {
@@ -37,10 +37,9 @@ async function choosePort(preferred = 8000) {
 }
 
 async function startBackend(root, token, signal, log, onExit, pythonPath) {
-  const python = pythonPath || path.join(root, ".venv", ...(process.platform === "win32"
-    ? ["Scripts", "python.exe"] : ["bin", "python"]));
-  if (!path.isAbsolute(python) || !existsSync(python)) {
-    throw new Error("Run uv sync in the CodeGraph checkout or set CodeGraph: Python Path to an existing interpreter.");
+  const python = resolvePython(root, pythonPath);
+  if (!python) {
+    throw new Error("The selected Python interpreter no longer exists. Open CodeGraph with Copilot again to pick one.");
   }
   const port = await choosePort();
   const url = `http://127.0.0.1:${port}`;

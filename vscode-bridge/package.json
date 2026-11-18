@@ -3,10 +3,11 @@
   "displayName": "CodeGraph AI Copilot Bridge",
   "description": "Connect the local CodeGraph AI explorer to a Copilot model in VS Code.",
   "publisher": "codegraph-local",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "engines": { "vscode": "^1.95.0" },
   "extensionKind": ["ui"],
+  "capabilities": { "untrustedWorkspaces": { "supported": false } },
   "main": "./extension.cjs",
   "contributes": {
     "commands": [
@@ -25,5 +26,8 @@
       }
     }
   },
-  "scripts": { "test": "node --test bridge.test.cjs" }
+  "scripts": {
+    "test": "node --test bridge.test.cjs",
+    "package": "npx --yes @vscode/vsce@3.7.1 package --no-dependencies --allow-missing-repository --skip-license"
+  }
 }

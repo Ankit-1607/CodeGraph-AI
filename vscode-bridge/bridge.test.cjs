@@ -1,9 +1,13 @@
 const assert = require("node:assert/strict");
 const http = require("node:http");
 const { once } = require("node:events");
+const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const path = require("node:path");
 const test = require("node:test");
 const { choosePort } = require("./backend.cjs");
 const { startBridge } = require("./bridge.cjs");
+const { isCheckout, localPython, resolvePython } = require("./setup.cjs");
 
 const payload = {
   instruction: "Use indexed evidence only.",
@@ -62,4 +66,22 @@ test("launcher prefers its usual port and leaves a running server alone", async 
   assert.equal(existing.listening, true);
   await new Promise((resolve) => existing.close(resolve));
   assert.equal(await choosePort(port), port);
+});
+
+test("installed extension can identify the app folder and find a Python runtime outside it", (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), "codegraph-setup-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  const api = path.join(root, "apps", "api");
+  mkdirSync(api, { recursive: true });
+  writeFileSync(path.join(api, "main.py"), "");
+  assert.equal(isCheckout(root), false);
+  writeFileSync(path.join(root, "pyproject.toml"), "");
+  assert.equal(isCheckout(root), true);
+  assert.equal(resolvePython(root), undefined);
+  assert.equal(resolvePython(root, api), undefined);
+  assert.equal(resolvePython(root, process.execPath), process.execPath);
+  const local = localPython(root);
+  mkdirSync(path.dirname(local), { recursive: true });
+  writeFileSync(local, "");
+  assert.equal(resolvePython(root), local);
 });
