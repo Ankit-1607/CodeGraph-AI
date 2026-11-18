@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CodeGraph AI | Repository explorer</title>
+  <link rel="stylesheet" href="/explorer-assets/styles.css?v=8">
+  <script type="module" src="/explorer-assets/explorer.js?v=7"></script>
+</head>
+<body>
+  <header><h1>CodeGraph AI</h1><p>Java repository explorer</p></header>
+  <main>
+    <section class="surface" aria-labelledby="repository-title">
+      <h2 id="repository-title">Repository</h2>
+      <div class="controls">
+        <label for="repository">Scanned repository</label>
+        <select id="repository" disabled></select>
+        <button id="refresh" type="button">Refresh</button>
+      </div>
+      <p id="repository-status" role="status">Loading repositories...</p>
+      <p id="snapshot"></p>
+      <p id="scan-status" role="status"></p>
+      <p id="scan-progress"></p>
+      <div class="controls">
+        <button id="refresh-index" type="button" hidden>Update selected files or folders</button>
+        <button id="delete-index" type="button" hidden>Delete index</button>
+      </div>
+      <p id="index-action-status" role="status"></p>
+      <div id="setup" hidden>
+        <p>Scan a Java checkout from this project's terminal, then refresh here. For a quick start:</p>
+        <pre>uv run python -m scripts.scan_local_repo ./tests/fixtures/fixture-java-project</pre>
+      </div>
+    </section>
+
+    <section class="surface" aria-labelledby="index-title">
+      <details id="index-panel">
+        <summary id="index-title">Index a local Java checkout</summary>
+        <form id="index-form">
+          <fieldset id="index-controls">
+            <div id="checkout-path">
+              <label for="checkout">Path on the CodeGraph AI server</label>
+              <input id="checkout" required maxlength="2048" placeholder="C:\repos\my-java-project">
+            </div>
+            <div id="refresh-paths" hidden>
+              <p id="refresh-target"></p>
+              <p>Only selected paths are read from disk. Other files keep their indexed contents. Dependencies are rebuilt across the full snapshot.</p>
+              <label for="refresh-files">Java file paths relative to the checkout (one per line)</label>
+              <textarea id="refresh-files" rows="3" spellcheck="false"></textarea>
+              <button id="use-symbol-file" type="button" hidden>Use open symbol’s file</button>
+              <label for="refresh-folders">Other folder paths (optional, one per line)</label>
+              <textarea id="refresh-folders" rows="2" spellcheck="false"></textarea>
+              <button id="cancel-refresh" type="button">Back to new index</button>
+            </div>
+            <button id="browse-folders" type="button">Browse folders</button>
+            <p id="new-index-help">Select one or more repository-relative folders (including package directories), or leave empty to index the entire checkout. Selected folders are scanned together. References to code outside them may remain unresolved.</p>
+            <div id="folder-browser" hidden>
+              <p id="folder-location"></p>
+              <button id="parent-folder" type="button">Up one folder</button>
+              <ul id="folder-list" class="items"></ul>
+              <button id="more-folders" type="button" hidden>More folders</button>
+            </div>
+            <ul id="selected-folders" class="items"></ul>
+            <button id="start-index" type="submit">Index entire checkout</button>
+          </fieldset>
+        </form>
+        <p id="index-status" role="status"></p>
+      </details>
+    </section>
+
+    <div class="workspace">
+      <section class="surface" aria-labelledby="search-title">
+        <h2 id="search-title">Find code</h2>
+        <form id="search">
+          <fieldset id="search-controls" disabled>
+            <label for="mode">Search by</label>
+            <select id="mode">
+              <option value="name">Class or method name</option>
+              <option value="phrase">Feature description</option>
+            </select>
+            <label for="query">Search query</label>
+            <div class="query-controls">
+              <div class="query-field">
+                <input id="query" name="query" type="search" placeholder="e.g. processPayment" maxlength="256"
+                       autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false"
+                       aria-controls="suggestions" required>
+                <ul id="suggestions" role="listbox" aria-label="Search suggestions" hidden></ul>
+                <span id="suggestion-status" class="visually-hidden" role="status"></span>
+              </div>
+              <button type="submit">Search</button>
+            </div>
+          </fieldset>
+        </form>
+        <p id="search-status" role="status">Select a repository with an active snapshot.</p>
+        <ul id="results" class="items"></ul>
+        <button id="more" type="button" hidden>Show more</button>
+      </section>
+
+      <section class="surface" aria-labelledby="symbol-title">
+        <h2 id="symbol-title" tabindex="-1">Symbol details</h2>
+        <p id="symbol-status" role="status">Select a search result to explore it.</p>
+        <div id="details" hidden>
+          <p id="kind" class="tag"></p>
+          <p id="qualified" class="symbol-name"></p>
+          <dl>
+            <dt>Signature</dt><dd id="signature"></dd>
+            <dt>Location</dt><dd id="location"></dd>
+          </dl>
+          <details open>
+            <summary>Stored source</summary>
+            <p id="source-status" role="status"></p>
+            <pre id="source" hidden></pre>
+          </details>
+          <h3>Relationships</h3>
+          <div id="views" class="controls" role="group" aria-label="Relationship views">
+            <button type="button" data-view="callers" aria-pressed="true">Callers: What calls this?</button>
+            <button type="button" data-view="callees" aria-pressed="false">Callees: What does this call?</button>
+            <button type="button" data-view="impact" aria-pressed="false">Impact</button>
+          </div>
+          <p id="view-description"></p>
+          <div id="call-controls" class="controls">
+            <div class="controls" role="group" aria-label="Call neighborhood display">
+              <button type="button" id="graph-mode" aria-pressed="true">Graph</button>
+              <button type="button" id="list-mode" aria-pressed="false">List</button>
+            </div>
+            <button type="button" id="expand-calls" disabled>Expand one level</button>
+          </div>
+          <p id="coverage"></p>
+          <p id="relationship-status" role="status"></p>
+          <div id="call-graph" class="graph-scroll" hidden></div>
+          <ul id="relationships" class="items"></ul>
+          <section id="call-sites" aria-labelledby="call-site-title" hidden>
+            <h4 id="call-site-title" tabindex="-1">Call sites</h4>
+            <p id="call-site-pair"></p>
+            <ul id="call-site-options" class="items"></ul>
+            <p id="call-site-status" role="status"></p>
+            <pre id="call-site-source" hidden></pre>
+          </section>
+          <details class="ask-panel">
+            <summary>Ask about this</summary>
+            <p id="ask-context"></p>
+            <p>Questions go to the server's configured reasoning provider. Avoid entering sensitive text.</p>
+            <div id="ask-starters" class="controls" role="group" aria-label="Starter questions">
+              <button type="button">What does this method do?</button>
+              <button type="button">Why does it call this service?</button>
+              <button type="button">What might be affected if I change it?</button>
+            </div>
+            <form id="ask-form">
+              <label for="ask-question">Question about this symbol</label>
+              <textarea id="ask-question" maxlength="2000" rows="3" required></textarea>
+              <button id="ask-submit" type="submit">Ask</button>
+            </form>
+            <p id="ask-status" role="status"></p>
+            <div id="ask-result"></div>
+          </details>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Callable, Iterator
+import stat
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -40,6 +41,81 @@ class DiscoveryResult:
     total_seen: int = 0
 
 
+@dataclass(frozen=True)
+class RefreshPaths:
+    folders: frozenset[Path]
+    files: frozenset[Path]
+
+    def includes(self, path: Path) -> bool:
+        return path in self.files or any(path.is_relative_to(folder) for folder in self.folders)
+
+    def candidates(self, root: Path) -> Iterator[Path]:
+        for folder in sorted(self.folders):
+            yield from _walk(root / folder, frozenset())
+        yield from (root / file for file in sorted(self.files))
+
+
+def refresh_path(root: Path, raw: str, *, folder: bool = False) -> tuple[Path, bool]:
+    parts = raw.replace("\\", "/").split("/")
+    if any(
+        not part or part.endswith((".", " ")) or ":" in part or "\0" in part or is_ignored_dir(part)
+        for part in parts
+    ):
+        raise IngestionError("select repository-relative Java files or folders; ignored paths are not allowed")
+    relative = Path(*parts)
+    if not folder and detect_language(relative.as_posix()) not in SUPPORTED_LANGUAGES:
+        raise IngestionError("select a Java source file")
+    path = root
+    try:
+        for idx, part in enumerate(parts):
+            path /= part
+            mode = path.lstat().st_mode
+            if stat.S_ISLNK(mode) or path.is_junction():
+                raise IngestionError("refresh paths cannot contain filesystem links")
+            want_directory = folder or idx < len(parts) - 1
+            if not (stat.S_ISDIR(mode) if want_directory else stat.S_ISREG(mode)):
+                raise IngestionError("refresh path does not match the selected file or folder type")
+    except FileNotFoundError:
+        return relative, False
+    except OSError as exc:
+        raise IngestionError("could not inspect a selected path; check permissions and retry") from exc
+    resolved = _assert_inside_root(root, path).relative_to(root)
+    if any(is_ignored_dir(part) for part in resolved.parts):
+        raise IngestionError("refresh paths cannot contain ignored paths")
+    return resolved, True
+
+
+def prepare_refresh(
+    root: Path, selection: dict[str, list[str]], scope: Sequence[str], previous_paths: Iterable[str],
+) -> tuple[RefreshPaths, RefreshPaths]:
+    indexed = {Path(path) for path in previous_paths}
+    allowed = tuple(Path(folder) for folder in scope)
+    selected_folders: set[Path] = set()
+    selected_files: set[Path] = set()
+    existing_folders: set[Path] = set()
+    existing_files: set[Path] = set()
+    for key, selected, existing in (
+        ("folders", selected_folders, existing_folders), ("files", selected_files, existing_files),
+    ):
+        for raw in selection.get(key, []):
+            folder = key == "folders"
+            path, exists = refresh_path(root, raw, folder=folder)
+            if allowed and not any(path.is_relative_to(parent) for parent in allowed):
+                raise IngestionError("refresh paths must be inside this index's original folder scope")
+            if not exists and not (
+                any(old.is_relative_to(path) for old in indexed) if folder else path in indexed
+            ):
+                raise IngestionError("a selected path does not exist and has no previously indexed Java source")
+            selected.add(path)
+            if exists:
+                existing.add(path)
+    if not (selected_folders or selected_files):
+        raise IngestionError("select at least one Java file or folder to refresh")
+    roots = frozenset(path for path in existing_folders if not any(p in existing_folders for p in path.parents))
+    files = frozenset(path for path in existing_files if not any(path.is_relative_to(p) for p in roots))
+    return RefreshPaths(frozenset(selected_folders), frozenset(selected_files)), RefreshPaths(roots, files)
+
+
 def resolve_repository_root(path: str | os.PathLike[str]) -> Path:
     root = Path(path).expanduser().resolve(strict=False)
     if not root.exists():
@@ -49,6 +125,32 @@ def resolve_repository_root(path: str | os.PathLike[str]) -> Path:
     return root
 
 
+def resolve_scope_folder(root: Path, folder: str, extra_ignored: frozenset[str] = frozenset()) -> Path:
+    parts = folder.replace("\\", "/").split("/")
+    if any(
+        part in {"", ".", ".."} or ":" in part or "\0" in part or is_ignored_dir(part, extra_ignored)
+        for part in parts
+    ):
+        raise IngestionError("select only visible, repository-relative folders")
+    path = root
+    for part in parts:
+        path = path / part
+        if path.is_symlink() or path.is_junction() or not path.is_dir():
+            raise IngestionError("a selected folder no longer exists or is a filesystem link")
+    resolved = _assert_inside_root(root, path)
+    relative = resolved.relative_to(root)
+    if not relative.parts or any(is_ignored_dir(part, extra_ignored) for part in relative.parts):
+        raise IngestionError("select only visible, repository-relative folders")
+    return resolved
+
+
+def normalize_scope(
+    root: Path, folders: Sequence[str], extra_ignored: frozenset[str] = frozenset(),
+) -> tuple[str, ...]:
+    paths = {resolve_scope_folder(root, folder, extra_ignored).relative_to(root) for folder in folders}
+    return tuple(sorted(path.as_posix() for path in paths if not any(parent in paths for parent in path.parents)))
+
+
 def discover_files(
     root: Path,
     *,
@@ -56,15 +158,20 @@ def discover_files(
     max_files: int,
     extra_ignored_dirs: frozenset[str] = frozenset(),
     languages: frozenset[Language] = SUPPORTED_LANGUAGES,
-    on_progress: Callable[[int], None] | None = None,
+    folders: Sequence[str] = (),
+    on_file: Callable[[str, int], None] | None = None,
+    candidates: Iterable[Path] | None = None,
 ) -> DiscoveryResult:
     """Walk `root` without following symlinks, keeping only supported, non-binary source files."""
     result = DiscoveryResult(root=root)
-    for abs_path in _walk(root, extra_ignored_dirs):
+    if candidates is None:
+        starts = [root / folder for folder in normalize_scope(root, folders, extra_ignored_dirs)] if folders else [root]
+        candidates = (path for start in starts for path in _walk(start, extra_ignored_dirs))
+    for abs_path in candidates:
         result.total_seen += 1
-        if on_progress is not None and result.total_seen % 256 == 0:
-            on_progress(result.total_seen)
         rel = normalize_repo_path(str(abs_path.relative_to(root)))
+        if on_file is not None and (result.total_seen == 1 or result.total_seen % 256 == 0):
+            on_file(rel, result.total_seen)
         if len(result.files) >= max_files:
             result.skipped.append(SkippedFile(rel, "max_files_exceeded"))
             continue
@@ -134,8 +241,10 @@ def _walk(root: Path, extra_ignored: frozenset[str]) -> Iterator[Path]:
         pending.extend(reversed(directories))
 
 
-def _assert_inside_root(root: Path, candidate: Path) -> None:
+def _assert_inside_root(root: Path, candidate: Path) -> Path:
     try:
-        candidate.resolve(strict=True).relative_to(root)
+        resolved = candidate.resolve(strict=True)
+        resolved.relative_to(root)
     except (ValueError, OSError) as exc:
         raise UnsafePathError(f"path escapes repository root: {candidate}") from exc
+    return resolved

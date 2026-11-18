@@ -58,11 +58,13 @@ def test_discovery_only_resolves_paths_for_supported_files(tmp_path: Path, monke
     guard = Mock(wraps=scanner._assert_inside_root)
     monkeypatch.setattr(scanner, "_assert_inside_root", guard)
     progress: list[int] = []
-    result = discover_files(tmp_path, max_file_size_bytes=1000, max_files=1000, on_progress=progress.append)
+    result = discover_files(
+        tmp_path, max_file_size_bytes=1000, max_files=1000, on_file=lambda _, count: progress.append(count),
+    )
     assert [f.path for f in result.files] == ["Keep.java"]
     assert len(result.skipped) == 255 and {f.reason for f in result.skipped} == {"unsupported_language"}
     guard.assert_called_once_with(tmp_path, tmp_path / "Keep.java")
-    assert progress == [256]
+    assert progress == [1, 256]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlink creation needs privileges on Windows")

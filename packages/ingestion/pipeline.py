@@ -35,7 +35,9 @@ from packages.ingestion.progress import ScanMonitor, ScanProgress
 from packages.ingestion.scanner import (
     DiscoveredFile,
     discover_files,
+    prepare_refresh,
     read_source,
+    refresh_path,
     resolve_repository_root,
 )
 from packages.parsers.registry import get_parser_for_language
@@ -57,6 +59,7 @@ from packages.storage.repositories.core import (
 logger = logging.getLogger(__name__)
 
 _GRAPH_BATCH_SIZE = 2000
+_SOURCE_BATCH_SIZE = 500
 _SYMBOL_STATS = (
     (SymbolKind.CLASS, "classes"),
     (SymbolKind.INTERFACE, "interfaces"),
@@ -157,12 +160,15 @@ def scan_local_repository(
             run = runs.get(run_id)
             if run is None or run.repository_id != repo.id or run.status != AnalysisRunStatus.RUNNING:
                 raise IngestionError("scan requires a claimed analysis run for this repository")
+        selection = run.selection
+        commit_sha = git.commit_sha if selection is None else None
         revision = RevisionStore(s).create(
-            repo.id, commit_sha=git.commit_sha, branch_name=git.branch_name, analysis_run_id=run.id
+            repo.id, commit_sha=commit_sha, branch_name=git.branch_name, analysis_run_id=run.id
         )
         run.revision_id = revision.id
         s.commit()
         repo_id, repo_name, run_id, rev_id = repo.id, repo.name, run.id, revision.id
+        folders = tuple((repo.metadata_ or {}).get("scan_folders", ()))
 
     monitor = ScanMonitor(on_progress)
     try:
@@ -176,7 +182,7 @@ def scan_local_repository(
                 if next_stage != AnalysisStage.DISCOVERY:
                     runs.set_stage(run, next_stage)
 
-            stats = _execute(s, set_stage, repo_id, rev_id, root, settings, monitor)
+            stats = _execute(s, set_stage, repo_id, rev_id, root, settings, monitor, folders, selection)
             RevisionStore(s).publish(RevisionStore(s).get(rev_id))
             stats["duration_seconds"] = round(time.perf_counter() - monitor.started, 3)
             stats["stage_seconds"] = {
@@ -197,10 +203,10 @@ def scan_local_repository(
             s.commit()
         monitor.emit("failed", detail=error)
         return ScanSummary(
-            repo_id, repo_name, run_id, rev_id, git.commit_sha, AnalysisRunStatus.FAILED, {}, error=error
+            repo_id, repo_name, run_id, rev_id, commit_sha, AnalysisRunStatus.FAILED, {}, error=error
         )
     monitor.emit("completed")
-    return ScanSummary(repo_id, repo_name, run_id, rev_id, git.commit_sha, AnalysisRunStatus.SUCCEEDED, stats)
+    return ScanSummary(repo_id, repo_name, run_id, rev_id, commit_sha, AnalysisRunStatus.SUCCEEDED, stats)
 
 
 # -- stages --------------------------------------------------------------------------------
@@ -214,17 +220,51 @@ def _execute(
     root: Path,
     settings: Settings,
     monitor: ScanMonitor,
+    folders: tuple[str, ...],
+    selection: dict[str, list[str]] | None,
 ) -> dict[str, object]:
     set_stage(AnalysisStage.DISCOVERY)
     batch_size = settings.lexical_scan_batch_files
     if batch_size and settings.java_resolver_mode != "lexical":
         raise IngestionError("LEXICAL_SCAN_BATCH_FILES requires JAVA_RESOLVER_MODE=lexical")
+    retained: dict[str, uuid.UUID] = {}
+    previous_files = ()
+    store = FileStore(session)
+    selected = None
+    candidates = None
+    if selection is not None:
+        previous = RevisionStore(session).resolve(repo_id, None)
+        previous_files = store.snapshot_metadata(previous.id)
+        selected, existing = prepare_refresh(root, selection, folders, (path for _, path, *_ in previous_files))
+        candidates = existing.candidates(root)
     discovery = discover_files(
         root, max_file_size_bytes=settings.max_file_size_bytes, max_files=settings.max_repository_files,
-        on_progress=lambda count: monitor.emit("running", count, unit="files inspected"),
+        folders=folders, candidates=candidates,
+        on_file=lambda path, seen: monitor.emit("running", seen, unit="files inspected", file_path=path),
     )
-    file_count = len(discovery.files)
+    refreshed = len(discovery.files)
+    if selection is None and folders and not refreshed:
+        raise IngestionError("no eligible Java files were found in the selected folders")
     skipped = dict(Counter(item.reason for item in discovery.skipped))
+    if selected is not None:
+        if skipped.keys() - {"unsupported_language"}:
+            raise IngestionError("selected files could not all be read within scan limits; review the paths and limits")
+        from_disk = {Path(file.path) for file in discovery.files}
+        for file_id, relative, language, size, digest, has_content in previous_files:
+            path = Path(relative)
+            if selected.includes(path):
+                if path not in from_disk and refresh_path(root, relative)[1]:
+                    raise IngestionError("an indexed file in the selection was skipped; retry after checking its path")
+                continue
+            if not has_content:
+                raise IngestionError("an unchanged file has no stored source; rebuild the entire index first")
+            retained[relative] = file_id
+            discovery.files.append(DiscoveredFile(relative, root / path, Language(language), size, digest))
+        if len(discovery.files) > settings.max_repository_files:
+            raise IngestionError("the combined snapshot exceeds MAX_REPOSITORY_FILES")
+        discovery.files.sort(key=lambda file: file.path)
+    del previous_files
+    file_count = len(discovery.files)
     stats: dict[str, object] = {
         "files_discovered": file_count,
         "files_skipped": len(discovery.skipped),
@@ -233,14 +273,30 @@ def _execute(
         "source_bytes": sum(f.size_bytes for f in discovery.files),
     }
     stats["incremental"] = _diff_against_previous(session, repo_id, rev_id, discovery.files)
+    if selection is not None:
+        stats["partial_refresh"] = {"files_read_from_disk": refreshed, "files_retained": len(retained)}
     monitor.emit(
-        "completed", file_count, discovery.total_seen, "files accepted", f"Skipped: {skipped}" if skipped else None
+        "completed", refreshed, discovery.total_seen, "files accepted", f"Skipped: {skipped}" if skipped else None
     )
 
-    if batch_size:
-        stats.update(_batched_lexical_graph(session, set_stage, repo_id, rev_id, discovery.files, settings, monitor))
-    else:
-        stats.update(_in_memory_graph(session, set_stage, repo_id, rev_id, discovery.files, settings, monitor))
+    def read_batch(batch: tuple[DiscoveredFile, ...]) -> Iterator[tuple[DiscoveredFile, str]]:
+        ids = [retained[f.path] for f in batch if f.path in retained]
+        contents = store.source_contents(ids) if ids else {}
+        for f in batch:
+            if (file_id := retained.get(f.path)) is not None:
+                source = contents.get(file_id)
+                if source is None:
+                    raise IngestionError("an unchanged file has no stored source; rebuild the entire index first")
+            else:
+                if selection is not None:
+                    path, exists = refresh_path(root, f.path)
+                    if not exists or path.as_posix() != f.path:
+                        raise IngestionError("a selected file moved during refresh; retry after saving edits")
+                source = read_source(f, verify_hash=bool(batch_size) or selection is not None)
+            yield f, source
+
+    build_graph = _batched_lexical_graph if batch_size else _in_memory_graph
+    stats.update(build_graph(session, set_stage, repo_id, rev_id, discovery.files, settings, monitor, read_batch))
 
     set_stage(AnalysisStage.STATIC_ANALYSIS)
     from packages.static_analysis import analyze_revision
@@ -288,16 +344,17 @@ def _in_memory_graph(
     files: list[DiscoveredFile],
     settings: Settings,
     monitor: ScanMonitor,
+    read_batch: Callable[[tuple[DiscoveredFile, ...]], Iterator[tuple[DiscoveredFile, str]]],
 ) -> dict[str, object]:
     stats: dict[str, object] = {}
     file_count = len(files)
     set_stage(AnalysisStage.PARSING)
     parsed: list[tuple[DiscoveredFile, ParsedFile, str]] = []
     monitor.emit("running", 0, file_count, "files parsed")
-    for count, f in enumerate(files, 1):
-        source = read_source(f)
-        parsed.append((f, _parse(f, source), source))
-        monitor.emit("running", count, file_count, "files parsed")
+    for batch in batched(files, _SOURCE_BATCH_SIZE):
+        for f, source in read_batch(batch):
+            monitor.emit("running", len(parsed), file_count, "files parsed", file_path=f.path)
+            parsed.append((f, _parse(f, source), source))
     stats["files_parsed"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.SUCCESS)
     stats["files_partial"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.PARTIAL)
     stats["files_failed"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.FAILED)
@@ -368,6 +425,7 @@ def _batched_lexical_graph(
     files: list[DiscoveredFile],
     settings: Settings,
     monitor: ScanMonitor,
+    read_batch: Callable[[tuple[DiscoveredFile, ...]], Iterator[tuple[DiscoveredFile, str]]],
 ) -> dict[str, object]:
     resolver = JavaResolver()
     versions: dict[SymbolKey, uuid.UUID] = {}
@@ -386,8 +444,8 @@ def _batched_lexical_graph(
             processed = 0
             for batch in batched(files, settings.lexical_scan_batch_files):
                 parsed: list[tuple[DiscoveredFile, ParsedFile, str]] = []
-                for f in batch:
-                    source = read_source(f, verify_hash=True)
+                monitor.emit("running", processed, total, "files parsed", file_path=batch[0].path)
+                for f, source in read_batch(batch):
                     parsed.append((f, _parse(f, source), source))
                 rows = _persist_files(session, repo_id, rev_id, parsed)
                 batch_versions = _persist_symbols(session, repo_id, rev_id, parsed, rows, settings, allocated_keys)

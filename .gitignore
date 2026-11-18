@@ -5,6 +5,7 @@ __pycache__/
 .venv/
 build/
 dist/
+*.vsix
 **/target/
 .pytest_cache/
 .ruff_cache/
@@ -14,6 +15,7 @@ dist/
 .env
 .env.*
 !.env.example
+reasoning.local.xml
 
 # Local data
 data/

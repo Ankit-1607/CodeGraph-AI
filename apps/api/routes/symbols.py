@@ -13,6 +13,7 @@ from apps.api.schemas import (
     SourceResponse,
     SymbolOut,
     SymbolPage,
+    SymbolSuggestion,
     TransitiveResponse,
 )
 from packages.core.enums import EdgeType, SymbolKind
@@ -48,6 +49,18 @@ def list_symbols(
     return SymbolPage(
         repository_id=repository_id, revision_id=revision.id, items=items, total=total, limit=limit, offset=offset
     )
+
+
+@router.get("/repositories/{repository_id}/symbols/suggestions", response_model=list[SymbolSuggestion])
+def suggest_symbols(
+    repository_id: uuid.UUID,
+    session: SessionDep,
+    revision_id: uuid.UUID | None = None,
+    q: str | None = Query(default=None, max_length=256),
+) -> list[SymbolSuggestion]:
+    revision = GraphService(session).revision(repository_id, revision_id)
+    rows = SymbolStore(session).suggest(revision.id, q.strip() if q else None)
+    return [SymbolSuggestion(symbol_id=row.symbol_id, qualified_name=row.qualified_name) for row in rows]
 
 
 @router.get("/repositories/{repository_id}/symbols/{symbol_id}", response_model=SymbolOut)
@@ -117,6 +130,7 @@ def get_transitive(
     depth: int = Query(default=2, ge=1, le=6),
     edge_types: list[EdgeType] | None = Query(default=None),
     limit: int = Query(default=200, ge=1, le=500),
+    include_focus_coverage: bool = False,
 ) -> TransitiveResponse:
     svc = GraphService(session)
     revision = svc.revision(repository_id, revision_id)
@@ -128,14 +142,18 @@ def get_transitive(
         edge_types=frozenset(edge_types) if edge_types else None,
         limit=limit,
     )
+    target = svc.node(revision, symbol_id)
     return TransitiveResponse(
         repository_id=repository_id,
         revision_id=revision.id,
-        target=SymbolOut.from_node(svc.node(revision, symbol_id)),
+        target=SymbolOut.from_node(target),
         direction=direction,
         depth=depth,
         relationships=[RelationshipOut.from_relationship(r) for r in rels],
         truncated=truncated,
+        focus_reference_status_counts=(
+            svc.reference_status_counts(revision, target.symbol_version_id) if include_focus_coverage else None
+        ),
     )
 
 

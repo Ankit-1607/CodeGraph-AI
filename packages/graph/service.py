@@ -102,12 +102,12 @@ class GraphService:
         graph = self.graph(revision)
         if not graph.has_node(sv.id):
             raise SymbolNotFoundError(f"symbol {symbol_id} not in graph for revision {revision.id}")
-        refs = ReferenceStore(self.s).for_source(revision.id, sv.id)
-        counts: dict[str, int] = {}
-        for r in refs:
-            counts[r.resolution_status] = counts.get(r.resolution_status, 0) + 1
+        counts = self.reference_status_counts(revision, sv.id)
         unresolved = counts.get(ResolutionStatus.UNRESOLVED.value, 0) + counts.get(ResolutionStatus.AMBIGUOUS.value, 0)
         return dependency_report(graph, sv.id, unresolved_reference_count=unresolved, reference_status_counts=counts)
+
+    def reference_status_counts(self, revision: RevisionRow, symbol_version_id: UUID) -> dict[str, int]:
+        return ReferenceStore(self.s).status_counts(revision.id, source_symbol_version_id=symbol_version_id)
 
     def transitive(
         self,

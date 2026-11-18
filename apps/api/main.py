@@ -1,9 +1,11 @@
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from apps.api import middleware
 from apps.api.routes import findings, git, graph, health, reasoning, repositories, search, symbols
@@ -12,6 +14,7 @@ from packages.core.exceptions import CodeGraphError, NotFoundError
 from packages.core.logging import configure_logging
 
 API_V1_PREFIX = "/api/v1"
+EXPLORER = Path(__file__).with_name("explorer")
 logger = logging.getLogger(__name__)
 
 
@@ -38,6 +41,14 @@ def create_app() -> FastAPI:
     app.include_router(search.router, prefix=API_V1_PREFIX)
     app.include_router(findings.router, prefix=API_V1_PREFIX)
     app.include_router(git.router, prefix=API_V1_PREFIX)
+    app.mount("/explorer-assets", StaticFiles(directory=EXPLORER), name="explorer-assets")
+
+    @app.get("/", include_in_schema=False)
+    async def explorer() -> FileResponse:
+        return FileResponse(
+            EXPLORER / "index.html",
+            headers={"Content-Security-Policy": "default-src 'self'; object-src 'none'; frame-ancestors 'none'"},
+        )
 
     middleware.install(app, get_settings)
 

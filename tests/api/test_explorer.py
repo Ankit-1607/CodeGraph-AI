@@ -1,0 +1,242 @@
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from packages.core.config import get_settings
+from packages.core.enums import AnalysisStage
+from packages.ingestion.pipeline import ScanSummary
+from packages.ingestion.progress import ScanProgress
+
+FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "fixture-java-project"
+BASE = "/api/v1/repositories"
+PACKAGES = "src/main/java/com/example"
+
+
+def test_explorer_shell_and_assets_keep_existing_api_auth(client: TestClient, monkeypatch) -> None:
+    monkeypatch.setenv("API_KEYS", "test-key")
+    get_settings.cache_clear()
+    page = client.get("/")
+    assert page.status_code == 200
+    assert "Java repository explorer" in page.text
+    assert "frame-ancestors 'none'" in page.headers["Content-Security-Policy"]
+    for asset in ("/explorer-assets/explorer.js", "/explorer-assets/styles.css"):
+        assert asset in page.text
+        assert client.get(asset).status_code == 200
+    assert "test-key" not in page.text
+    assert client.get("/api/v1/repositories").status_code == 401
+    assert client.get("/api/v1/repositories", headers={"X-API-Key": "test-key"}).status_code == 200
+    assert client.get("/docs").status_code == 200
+
+
+def test_explorer_question_uses_snapshot_and_links_to_stored_evidence(
+    client: TestClient, scanned_fixture: ScanSummary, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = f"{BASE}/{scanned_fixture.repository_id}"
+    revision = str(scanned_fixture.revision_id)
+    payment, = client.get(f"{url}/symbols", params={"q": "PaymentService.processPayment(Order)"}).json()["items"]
+    payload = {
+        "revision_id": revision, "target_symbol_id": payment["symbol_id"],
+        "question": "What does this method do?", "include_evidence_packet": True,
+    }
+    disabled = client.post(f"{url}/questions", json=payload)
+    assert disabled.status_code == 503 and disabled.json()["error"]["code"] == "LLM_DISABLED"
+    assert client.get(f"{url}/symbols/{payment['symbol_id']}/dependencies").status_code == 200
+    monkeypatch.setenv("LLM_ENABLED", "true")
+    monkeypatch.setenv("LLM_PROVIDER", "fake")
+    monkeypatch.setenv("LLM_SOURCE_POLICY", "METADATA_ONLY")
+    get_settings.cache_clear()
+    response = client.post(f"{url}/questions", json=payload)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["revision_id"] == revision and body["model_metadata"]["provider"] == "fake"
+    assert body["evidence_packet"]["target"]["symbol_version_id"] == payment["symbol_version_id"]
+    assert all(section["kind"] == "INTERPRETATION" for section in body["answer"]["sections"])
+    cited = {ident for section in body["answer"]["sections"] for ident in section["evidence_ids"]}
+    reference = next(ref for ref in body["evidence_references"]
+                     if ref["evidence_id"] in cited and ref["symbol_version_id"])
+    source = client.get(f"{url}/symbols/{reference['symbol_version_id']}/source", params={"revision_id": revision})
+    assert source.status_code == 200 and source.json()["content"]
+
+
+def test_explorer_fixture_workflow_api_contract(client: TestClient, scanned_fixture: ScanSummary) -> None:
+    repositories = client.get("/api/v1/repositories").json()
+    repo = next(row for row in repositories if row["name"] == scanned_fixture.repository_name)
+    assert repo["active_revision_id"] == str(scanned_fixture.revision_id)
+    url = f"/api/v1/repositories/{repo['repository_id']}"
+    revision = {"revision_id": repo["active_revision_id"]}
+    symbols = client.get(f"{url}/symbols", params={**revision, "q": "processPayment", "kind": "METHOD"}).json()
+    payment, overload = (
+        next(item for item in symbols["items"] if item["qualified_name"].endswith(signature))
+        for signature in ("PaymentService.processPayment(Order)", "PaymentService.processPayment(Order,String)")
+    )
+    assert payment["symbol_id"] != overload["symbol_id"]
+    method = f"{url}/symbols/{payment['symbol_id']}"
+    assert "processPayment" in client.get(f"{method}/source", params=revision).json()["content"]
+    body = client.get(f"{method}/dependencies", params=revision).json()
+    caller = next(edge for edge in body["callers"] if "OrderService.processOrder(" in edge["source"]["qualified_name"])
+    assert caller["target"]["symbol_id"] == payment["symbol_id"]
+    assert caller["site_start_line"] > 0
+    related = client.get(f"{url}/symbols/{caller['source']['symbol_id']}", params=revision).json()
+    assert related["qualified_name"] == caller["source"]["qualified_name"]
+    impact = client.get(f"{method}/impact", params={**revision, "depth": 3, "limit": 50}).json()
+    assert any(item["symbol"]["symbol_id"] == related["symbol_id"] for item in impact["direct"])
+    search = client.post(f"{url}/search", json={**revision, "query": "process an order payment", "expand_graph": False})
+    assert search.status_code == 200 and search.json()["hits"]
+
+
+def test_symbol_suggestions_start_with_types_and_match_inside_names(
+    client: TestClient, scanned_fixture: ScanSummary,
+) -> None:
+    url = f"{BASE}/{scanned_fixture.repository_id}/symbols/suggestions"
+    revision = {"revision_id": str(scanned_fixture.revision_id)}
+    initial = client.get(url, params=revision)
+    assert initial.status_code == 200
+    suggestions = initial.json()
+    assert 0 < len(suggestions) <= 8
+    assert all("(" not in item["qualified_name"] for item in suggestions)
+    matches = client.get(url, params={**revision, "q": "yMeNt(oRdEr"}).json()
+    assert {item["qualified_name"].rsplit(".", 1)[-1] for item in matches} == {
+        "processPayment(Order)", "processPayment(Order,String)",
+    }
+    assert len({item["symbol_id"] for item in matches}) == 2
+    assert client.get(url, params={**revision, "q": "%"}).json() == []
+
+
+def test_call_neighborhood_preserves_direction_locations_and_expands_with_a_limit(
+    client: TestClient, scanned_fixture: ScanSummary,
+) -> None:
+    url = f"{BASE}/{scanned_fixture.repository_id}/symbols"
+    payment, = [
+        item for item in client.get(url, params={"q": "processPayment(Order)"}).json()["items"]
+        if item["qualified_name"].endswith("PaymentService.processPayment(Order)")
+    ]
+    params = {
+        "revision_id": str(scanned_fixture.revision_id), "direction": "INCOMING", "edge_types": "CALLS",
+        "include_focus_coverage": True,
+    }
+    path = f"{url}/{payment['symbol_id']}/transitive"
+    direct = client.get(path, params={**params, "depth": 1, "limit": 24}).json()
+    call = next(edge for edge in direct["relationships"] if "OrderService.processOrder(" in edge["source"]["qualified_name"])
+    assert call["target"]["symbol_id"] == payment["symbol_id"]
+    assert call["site_file_path"].endswith("/OrderService.java")
+    assert call["site_start_line"] == 22 and call["depth"] == 1
+    expanded = client.get(path, params={**params, "depth": 2, "limit": 24}).json()
+    assert any(
+        edge["source"]["qualified_name"].startswith("com.example.controller.OrderController.submit(")
+        and edge["target"]["symbol_id"] == call["source"]["symbol_id"] and edge["depth"] == 2
+        for edge in expanded["relationships"]
+    )
+    limited = client.get(path, params={**params, "depth": 2, "limit": 1}).json()
+    assert limited["truncated"] and len(limited["relationships"]) == 1
+    outgoing = client.get(f"{url}/{call['source']['symbol_id']}/transitive", params={
+        **params, "direction": "OUTGOING", "depth": 1,
+    }).json()
+    assert outgoing["focus_reference_status_counts"]["EXTERNAL"] >= 1
+    assert call["edge_id"] in {edge["edge_id"] for edge in outgoing["relationships"]}
+
+
+def test_local_folder_browser_enforces_policy_and_scope(client: TestClient, monkeypatch) -> None:
+    browse = f"{BASE}/local-folders"
+    monkeypatch.setenv("ALLOW_LOCAL_REPOSITORY_PATHS", "false")
+    get_settings.cache_clear()
+    assert client.post(browse, json={"local_path": str(FIXTURE)}).status_code == 400
+    monkeypatch.setenv("ALLOW_LOCAL_REPOSITORY_PATHS", "true")
+    get_settings.cache_clear()
+    response = client.post(browse, json={"local_path": str(FIXTURE), "folder": PACKAGES})
+    assert response.status_code == 200, response.text
+    assert f"{PACKAGES}/service" in response.json()["folders"]
+    for invalid in ("../", ".git", str(FIXTURE.parent), f"{PACKAGES}/missing"):
+        body = {"local_path": str(FIXTURE), "folder": invalid}
+        assert client.post(browse, json=body).status_code == 400
+        assert client.post(BASE, json={"local_path": str(FIXTURE), "folders": [invalid]}).status_code == 400
+
+
+def test_scoped_scan_keeps_full_index_and_resolves_cross_folder_call(
+    client: TestClient, scanned_fixture: ScanSummary, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALLOW_LOCAL_REPOSITORY_PATHS", "true")
+    get_settings.cache_clear()
+    service, model = f"{PACKAGES}/service", f"{PACKAGES}/model"
+    payload = {"local_path": str(FIXTURE), "folders": [service, model, service]}
+    scoped = client.post(BASE, json=payload)
+    assert scoped.status_code == 201, scoped.text
+    repo = scoped.json()
+    assert repo["scan_folders"] == [model, service]
+    assert repo["repository_id"] != str(scanned_fixture.repository_id)
+    same = client.post(BASE, json={**payload, "folders": [model, service]})
+    assert same.status_code == 201
+    assert same.json()["repository_id"] == repo["repository_id"]
+    assert client.post(BASE, json={"local_path": str(FIXTURE)}).json()["repository_id"] == str(
+        scanned_fixture.repository_id
+    )
+    url = f"{BASE}/{repo['repository_id']}"
+    started = client.post(f"{url}/scans")
+    assert started.status_code == 202, started.text
+    run = client.get(f"{url}/analysis-runs?limit=1").json()[0]
+    assert run["status"] == "SUCCEEDED", run
+    assert client.get(url).json()["active_revision_id"] == run["revision_id"]
+    full = client.get(f"{BASE}/{scanned_fixture.repository_id}").json()
+    assert full["active_revision_id"] == str(scanned_fixture.revision_id)
+    assert not client.get(f"{url}/symbols", params={"q": "OrderController"}).json()["items"]
+    methods = client.get(f"{url}/symbols", params={"q": "processPayment", "kind": "METHOD"}).json()["items"]
+    payment = next(item for item in methods if item["qualified_name"].endswith("processPayment(Order)"))
+    deps = client.get(f"{url}/symbols/{payment['symbol_id']}/dependencies").json()
+    assert any(
+        edge["target"]["qualified_name"].startswith("com.example.model.Order.") and edge["site_start_line"] > 0
+        for edge in deps["callees"]
+    )
+
+
+def test_live_progress_does_not_invent_an_eta(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from apps.api.routes import repositories
+
+    monkeypatch.setenv("ALLOW_LOCAL_REPOSITORY_PATHS", "true")
+    get_settings.cache_clear()
+    repo = client.post(BASE, json={"local_path": str(FIXTURE), "folders": [f"{PACKAGES}/service"]}).json()
+    url = f"{BASE}/{repo['repository_id']}"
+
+    def observe(run_id, *, session_factory, settings, on_progress):
+        from packages.storage.repositories.core import AnalysisRunStore
+
+        with session_factory() as session:
+            AnalysisRunStore(session).claim(run_id)
+            session.commit()
+        run_url = f"/api/v1/analysis-runs/{run_id}"
+        current = f"{PACKAGES}/service/PaymentService.java"
+        on_progress(ScanProgress(AnalysisStage.PARSING, "running", 3, 2, 2, 30, "files parsed", file_path=current))
+        running = client.get(run_url).json()
+        assert running["stage"] == "PARSING"
+        assert running["progress"]["file_path"] == current
+        assert running["progress"]["stage_remaining_seconds"] is None
+        on_progress(ScanProgress(AnalysisStage.PARSING, "running", 9, 8, 10, 30, "files parsed", file_path=current))
+        progress = client.get(run_url).json()["progress"]
+        assert (progress["processed"], progress["total"], progress["stage_remaining_seconds"]) == (10, 30, 16)
+
+    monkeypatch.setattr(repositories, "execute_scan", observe)
+    started = client.post(f"{url}/scans")
+    assert started.status_code == 202, started.text
+    assert client.get(f"/api/v1/analysis-runs/{started.json()['analysis_run_id']}").json()["progress"] is None
+
+
+def test_disappearing_scope_does_not_publish_a_partial_snapshot(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("ALLOW_LOCAL_REPOSITORY_PATHS", "true")
+    get_settings.cache_clear()
+    for folder in ("main", "other"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "Demo.java").write_text(f"package {folder}; class Demo {{}}", encoding="utf-8")
+    response = client.post(BASE, json={"local_path": str(tmp_path), "folders": ["main", "other"]})
+    assert response.status_code == 201, response.text
+    url = f"{BASE}/{response.json()['repository_id']}"
+    assert client.post(f"{url}/scans").status_code == 202
+    active = client.get(url).json()["active_revision_id"]
+    assert active
+    (tmp_path / "other").rename(tmp_path / "moved")
+    assert client.post(f"{url}/scans").status_code == 202
+    run = client.get(f"{url}/analysis-runs?limit=1").json()[0]
+    assert run["status"] == "FAILED"
+    assert run["stage"] == "DISCOVERY"
+    assert "selected folder" in run["error_message"]
+    assert client.get(url).json()["active_revision_id"] == active

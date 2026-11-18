@@ -61,12 +61,195 @@ uv run python scripts/scan_local_repo.py ./path/to/java-project
 uv run uvicorn apps.api.main:app --reload
 ```
 
+- `http://127.0.0.1:8000/` → repository explorer
 - `GET http://127.0.0.1:8000/health` → `{"status":"ok"}`
-- `http://127.0.0.1:8000/docs` → OpenAPI UI
+- `http://127.0.0.1:8000/docs` → OpenAPI UI for API development
 
 If `uv` is not on your `PATH`, use `python -m uv <command>`.
 
+### Run the local explorer and index from the browser
+
+From the CodeGraph AI checkout in PowerShell, with Python, `uv`, and Docker available:
+
+```powershell
+uv sync
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+# Set DATABASE_URL in .env to your local PostgreSQL connection.
+docker compose up -d postgres             # skip for a native PostgreSQL instance
+uv run alembic upgrade head
+$env:ALLOW_LOCAL_REPOSITORY_PATHS = "true"
+$env:SCAN_EXECUTOR = "background"
+$env:LLM_ENABLED = "false"
+$env:EMBEDDING_PROVIDER = "hashing"
+uv run uvicorn apps.api.main:app --host 127.0.0.1 --port 8000
+```
+
+Leave `API_KEYS` unset and open <http://127.0.0.1:8000/>. Expand **Index a local Java checkout**
+and enter its path on the machine running CodeGraph AI. To try the fixture, get its path with
+`(Resolve-Path .\tests\fixtures\fixture-java-project).Path`. Click **Index entire checkout**, or
+use **Browse folders** and check one or more repository-relative folders (for example,
+`src/main/java/com/example/service` and `src/main/java/com/example/model`). A scoped index has
+its own entry in the repository selector and never replaces the full index. Selected folders
+are analyzed together; calls to excluded source may remain unresolved. The scanner still
+applies its normal file limits and ignore rules.
+
+The Repository section shows the current stage, elapsed time, and, when the scanner reports
+them, file counts and the last reported file. After enough parsing samples it shows a rough
+**parsing-only** ETA; there is no reliable full-scan ETA. Live file and stage details are
+best-effort for a single API process using `SCAN_EXECUTOR=background`; another process or a
+Celery worker will show the persisted scan status instead. A previous successful snapshot
+remains usable while a rescan runs or if it fails.
+
+To pick up local edits, select an existing local index and click **Update selected files or
+folders**. Enter checkout-relative Java paths, use the open symbol's file, or select folders
+in the picker. A scoped index only accepts paths inside its original scope. To remove a
+deleted file or folder from the index, enter its former path. Unselected files keep their
+stored contents, even if they have changed on disk. CodeGraph AI reparses the combined
+snapshot and rebuilds dependencies so calls from unchanged files stay accurate. This is a
+selective disk refresh, not a guarantee of a fast incremental build.
+
+To remove indexed data, select an index and click **Delete index**. Confirm the deletion to
+remove its revisions, scan history, and other indexed data from CodeGraph AI. This does not
+delete checkout files or other full or scoped indexes. Deletion is blocked while that index
+has a queued or running scan.
+
+Once the fixture scan completes, search for `processPayment`. Open **PaymentService.processPayment(Order)**, not the overload
+with `String`, then select **OrderService.processOrder** under **Callers**. **Callees** lists
+outgoing resolved calls; **Impact** lists known code that could be affected by a change.
+
+In **Callers** or **Callees**, the graph starts one hop from the selected symbol. Arrows
+point from caller to callee. Select a node to refocus, or select an arrow to inspect its
+call-site locations and stored source. **Expand one level** goes up to three hops, with a
+limit of 24 recorded calls per neighborhood; the explorer flags truncated results.
+Switch to **List** for the same endpoints and call sites in a keyboard-friendly view.
+The graph only shows resolved internal calls. Direct self-calls at the focus are omitted.
+For types, edges attach to the actual calling or called members, and calls within the
+selected type are omitted.
+
+Focus the search box to open the suggestions dropdown. Name search matches anywhere in the
+name, ignoring case (for example, `yment` matches `processPayment`). Click a suggestion or
+use the arrow keys and Enter to fill the search box. Press **Search** to see results, then
+choose a result to open it. Press Escape to close the dropdown. **Feature description** shows example
+queries and accepts free text for ranked retrieval; try `process an order payment`.
+There is no LLM requirement. Keep `LLM_ENABLED=false` and `EMBEDDING_PROVIDER=hashing` for
+offline use. Source shown in the explorer comes from the stored snapshot, not arbitrary
+filesystem paths.
+
+The browser explorer is for local loopback use with `API_KEYS` unset and does not bypass
+existing API authentication. Do not expose this configuration on a shared network; shared
+deployments need repository-scoped authorization.
+
 ### Ask the first question
+
+In the explorer, open a symbol and expand **Ask about this**. Pick a starter or type a
+question, then press **Ask**. The request uses the selected repository, snapshot, and
+symbol. The panel separates AI interpretation from indexed evidence; a citation does
+not prove a claim. Select an evidence link to inspect the source, call, or finding behind
+it. Missing or withheld evidence is listed under **Limitations**.
+
+#### Choose a reasoning provider
+
+From the application directory, copy `reasoning.example.xml` to `reasoning.local.xml`
+(`Copy-Item reasoning.example.xml reasoning.local.xml` in PowerShell). Replace the
+`<reasoning>` element with **one** of these examples and restart the API:
+
+```xml
+<reasoning enabled="true" provider="fake" />
+<reasoning enabled="true" provider="openai" model="gpt-4.1-mini" apiKeyEnv="OPENAI_API_KEY" />
+<reasoning enabled="true" provider="anthropic" model="claude-sonnet-4-6" apiKeyEnv="ANTHROPIC_API_KEY" />
+<reasoning enabled="true" provider="gemini" model="gemini-2.5-flash" apiKeyEnv="GEMINI_API_KEY" />
+<reasoning enabled="true" provider="ollama" model="qwen2.5:7b" baseUrl="http://127.0.0.1:11434" />
+<reasoning enabled="true" provider="copilot" apiKeyEnv="CODEGRAPH_COPILOT_TOKEN" />
+```
+
+| XML attribute | Accepted values and defaults |
+| --- | --- |
+| `enabled` | `true` or `false`. Defaults to `false`. |
+| `provider` | `fake` (offline demo), `openai`, `anthropic` (Claude API), `gemini`, `ollama`, or `copilot` (VS Code bridge). |
+| `model` | Required for OpenAI, Anthropic, Gemini, and Ollama. Use an exact model ID available to your account or installed in Ollama. Optional for `fake`; omit for Copilot and choose a model in VS Code. |
+| `apiKeyEnv` | Name of a server-side variable. Recommended: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `CODEGRAPH_COPILOT_TOKEN`, respectively. Omit for Ollama and `fake`. |
+| `baseUrl` | Optional for Ollama (default `http://127.0.0.1:11434`) and Copilot (default `http://127.0.0.1:8769`) only. Use a loopback HTTP address with an explicit port and no path or credentials. The hosted adapters use their official endpoints. |
+| `sourcePolicy` | `METADATA_ONLY` (default), `SOURCE_ALLOWED`, or `DISABLED`. |
+
+For hosted providers, set the named variable in the API process environment or in
+the private `.env` next to the app (for example, `ANTHROPIC_API_KEY=your-key`).
+The XML contains the variable **name**, never the key, and neither file should be
+shared. Pick a model your account can use that supports structured JSON output.
+For Ollama, run Ollama locally and pull the configured model first
+(`ollama pull qwen2.5:7b`). Ollama accepts only a loopback address; run the API
+directly on the same host. There is no automatic fallback to a hosted provider.
+
+The default `sourcePolicy="METADATA_ONLY"` sends the question and indexed context
+such as names and relationships, but not indexed source snippets. Add
+`sourcePolicy="SOURCE_ALLOWED"` only if you intend to send bounded source snippets
+to the configured model. Don't paste sensitive data into a hosted question.
+`sourcePolicy="DISABLED"` or `enabled="false"` turns reasoning off without
+affecting search or the dependency graph. The fake provider works offline.
+
+Without XML, `LLM_ENABLED`, `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, and
+`LLM_SOURCE_POLICY` still work. Use `REASONING_API_KEY` for reasoning credentials;
+OpenAI also accepts the legacy `LLM_API_KEY`. XML takes precedence for provider selection, model,
+endpoint, key and source policy as a group. To use another XML path, set
+`CODEGRAPH_REASONING_CONFIG` in the API process environment. The XML API key is
+for reasoning only and doesn't change embedding settings. `LLM_TIMEOUT_SECONDS`,
+`LLM_MAX_OUTPUT_TOKENS`, and `LLM_MAX_RETRIES` are still environment settings, not XML
+attributes. Copilot requests aren't automatically retried, and the VS Code model
+controls its actual output budget.
+
+For a containerized API with a hosted provider or `fake`, use Docker Compose 2.24+
+and run `docker compose -f docker-compose.yml -f docker-compose.reasoning.yml --profile app up -d --build`.
+The override mounts `reasoning.local.xml` read-only and passes keys from `.env`
+to the API. Recreate the API after changing the XML or `.env` (use the same
+command with `--force-recreate api`).
+
+#### Use your VS Code Copilot sign-in
+
+The optional bridge lets you ask from the browser using a model available to your
+signed-in VS Code Copilot account. It doesn't open a coding-agent session,
+read editor files, execute tools, or reuse a GitHub PAT. Copilot may process
+prompts remotely; the same source policy applies.
+
+1. In desktop VS Code 1.95 or later, open **Extensions → … → Install from VSIX…**
+   and select the CodeGraph AI bridge `.vsix` included with the build. Opening a
+   checkout alone does not install a VS Code extension. If VS Code requests a
+   reload, reload the window.
+2. Open a trusted workspace and run **CodeGraph AI: Open with Copilot** from the
+   Command Palette. The extension uses an open CodeGraph checkout or asks for the
+   CodeGraph installation folder (not the Java repository you want to index).
+   If the installation has no `.venv`, pick an existing interpreter with CodeGraph
+   dependencies in the file dialog. Approve access and choose a model.
+3. The extension starts the local bridge and API, then opens the correct browser
+   tab. Use **Ask about this** there. No port configuration, token copying, Copilot
+   key, or manual XML edit is needed.
+
+The extension passes a fresh token directly to its own API process and uses
+`vscode-bridge/copilot.launch.xml` (`METADATA_ONLY`) instead of `reasoning.local.xml`.
+It uses local hashing embeddings, and the bridge listens on `127.0.0.1:8769`.
+The launcher prefers <http://127.0.0.1:8000/> and automatically picks a free local
+port if another process owns it. It doesn't stop or switch an existing standalone
+API, so use the tab opened by the Copilot launcher rather than an older tab.
+Use the same `DATABASE_URL` (including any schema options) to keep the existing
+indexes available. Use **CodeGraph AI: Stop Copilot Session** or close the
+Extension Development Host to stop the extension-managed instance. This workflow
+is for local use, not the Compose app profile or a shared deployment.
+The Anthropic adapter uses an API key; it does not reuse a Claude Code login.
+Antigravity sign-in is not supported.
+
+**For build maintainers:** Run `npm --prefix vscode-bridge run package` to produce
+the `.vsix` in `vscode-bridge`. Ship it alongside the CodeGraph application files.
+A future installer should provision the Python dependencies into the app's `.venv`
+and configure PostgreSQL. It can offer to install the VSIX with user consent
+(`code --install-extension <path-to-vsix>`), or give users the VS Code menu instructions
+above. The VSIX is the bridge only; it does not bundle the database or the Python app.
+
+To rerun the offline checks from the application directory:
+
+```powershell
+uv run pytest tests\unit\test_config.py tests\unit\test_llm_providers.py tests\integration\test_llm_dependency_explanation.py tests\api\test_explorer.py
+npm --prefix vscode-bridge test
+```
+
+The REST API remains available:
 
 ```bash
 REPO=<repository_id from the scan output>
@@ -78,9 +261,6 @@ curl "localhost:8000/api/v1/repositories/$REPO/symbols/<symbol_id>/dependencies"
 curl -X POST "localhost:8000/api/v1/repositories/$REPO/symbols/<symbol_id>/explanations/dependencies" \
      -H 'content-type: application/json' -d '{"include_evidence_packet": true}'
 ```
-
-Set `LLM_PROVIDER=fake` for a fully offline, deterministic provider that still produces grounded,
-schema-valid answers from the evidence packet.
 
 ### Verify a scan without an LLM (PowerShell)
 
@@ -230,6 +410,8 @@ batching). It requires `JAVA_RESOLVER_MODE=lexical`; `auto` and `javaparser` are
 downgraded. The scanner parses and persists each file batch, spools parsed records to a
 temporary file, and resolves references against one repository-wide declaration index.
 With PostgreSQL and psycopg, symbol and graph batches use transactional `COPY`.
+Explorer refreshes read retained source from the previous revision in batches too.
+They still re-resolve the combined snapshot, including callers outside the selected paths.
 Static analysis builds only the type-level graph it needs; chunking and embeddings also run
 in batches. The declaration index and type graph still grow with the repository, so this is
 not a fixed RAM limit. Allow temporary disk space and keep the checkout unchanged during the

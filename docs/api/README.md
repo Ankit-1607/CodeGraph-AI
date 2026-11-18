@@ -30,15 +30,23 @@ Responses include `repository_id` and `revision_id` (and `commit_sha` where rele
 
 | Method | Path | Notes |
 |---|---|---|
-| `POST` | `/repositories` | body `{url, branch}` (https only, no credentials) **or** `{local_path}` (requires `ALLOW_LOCAL_REPOSITORY_PATHS=true`). 201. |
-| `GET` | `/repositories` · `/repositories/{id}` | includes `active_revision_id` |
+| `POST` | `/repositories` | `{url, branch}` (HTTPS only, no credentials) **or** `{local_path, folders?}` (requires `ALLOW_LOCAL_REPOSITORY_PATHS=true`). Nonempty repository-relative `folders` create/reuse a separate scoped index. 201. |
+| `POST` | `/repositories/local-folders` | `{local_path, folder?, offset?}` lists one level of eligible child directories in pages, under the same local-path policy. |
+| `POST` | `/repositories/{id}/local-folders` | `{folder?, offset?}` browses a registered local checkout under the same policy. |
+| `GET` | `/repositories` · `/repositories/{id}` | includes `active_revision_id` and `scan_folders` |
+| `DELETE` | `/repositories/{id}` | 204; permanently deletes only this index and its history. Leaves other indexes and source files untouched. Rejected while a scan is queued or running. |
 | `GET` | `/repositories/{id}/revisions` | newest first; `state ∈ BUILDING/ACTIVE/FAILED/SUPERSEDED` |
-| `POST` | `/repositories/{id}/scans` | 202 `{analysis_run_id, status: "QUEUED"}`; executed by background task or Celery |
+| `POST` | `/repositories/{id}/scans` | 202 `{analysis_run_id, status: "QUEUED"}`; executed by background task or Celery. Optionally pass `{files?, folders?}` for a partial refresh of a previously published local index. |
 | `GET` | `/repositories/{id}/analysis-runs` · `/analysis-runs/{run_id}` | `status`, `stage`, sanitized error, `stats` (files, symbols by kind, call resolution counts, edges by type, findings, chunks, embeddings reused, git commits) |
 
 The scan ID returned by `POST` is the one attached to the revision. A claimed scan becomes
 `RUNNING` before source preparation. A second API scan for the same repository is rejected while
-one is queued or running. Stage updates during indexing are committed with the scan, not streamed.
+one is queued or running. Stage updates during indexing are committed with the scan. With the
+in-process background executor, polling the same API process can also return transient `progress`
+with elapsed time, counts, last reported file, and a parsing-stage estimate when available.
+Partial-refresh paths are relative to the checkout and must stay inside the original index
+scope. Unselected files come from the active snapshot, not disk. The completed revision
+contains a rebuilt dependency graph and does not claim to represent a single Git commit.
 
 ## Symbols (deterministic)
 
@@ -48,7 +56,7 @@ one is queued or running. Stage updates during indexing are committed with the s
 | `GET` | `/repositories/{id}/symbols/{symbol_id}` | `symbol_id` may be a stable symbol id or a symbol-version id |
 | `GET` | `…/symbols/{symbol_id}/source` | stored source, `context_lines ≤ 50` |
 | `GET` | `…/symbols/{symbol_id}/dependencies` | `callers`, `callees` (CALLS), `dependencies`, `dependents` (dependency policy), `reference_status_counts`, `edge_policy` |
-| `GET` | `…/symbols/{symbol_id}/transitive` | `direction=OUTGOING|INCOMING`, `depth ≤ 6`, `edge_types`, `limit ≤ 500`, `truncated` |
+| `GET` | `…/symbols/{symbol_id}/transitive` | `direction=OUTGOING|INCOMING`, `depth ≤ 6`, `edge_types`, `limit ≤ 500`, `truncated`; `include_focus_coverage=true` adds status counts for references recorded on the selected symbol (not the entire neighborhood) |
 | `GET` | `…/symbols/{symbol_id}/path?to={symbol_id}` | shortest dependency path |
 | `GET` | `…/symbols/{symbol_id}/impact` | `depth ≤ 6`; `direct` / `transitive` affected symbols with the introducing edge and path; disclaimer |
 

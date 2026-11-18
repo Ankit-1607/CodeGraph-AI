@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Annotated
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -29,6 +30,26 @@ class RepositoryCreate(BaseModel):
     local_path: str | None = Field(
         default=None, max_length=2048, description="dev-only; requires ALLOW_LOCAL_REPOSITORY_PATHS"
     )
+    folders: list[str] = Field(default_factory=list, max_length=100)
+
+
+class FolderLocation(BaseModel):
+    folder: str = Field(default="", max_length=2048)
+    offset: int = Field(default=0, ge=0)
+
+
+class CheckoutFolders(FolderLocation):
+    local_path: str = Field(min_length=1, max_length=2048)
+
+
+class PartialRefresh(BaseModel):
+    files: list[Annotated[str, Field(min_length=1, max_length=2048)]] = Field(default_factory=list, max_length=100)
+    folders: list[Annotated[str, Field(min_length=1, max_length=2048)]] = Field(default_factory=list, max_length=100)
+
+
+class CheckoutFolderPage(BaseModel):
+    folders: list[str]
+    next_offset: int | None
 
 
 class RepositoryOut(BaseModel):
@@ -37,6 +58,8 @@ class RepositoryOut(BaseModel):
     remote_url: str | None
     default_branch: str | None
     active_revision_id: UUID | None
+    is_local: bool = False
+    scan_folders: list[str] = Field(default_factory=list)
     created_at: datetime
 
 
@@ -51,6 +74,16 @@ class RevisionOut(BaseModel):
     analysis_run_id: UUID | None
 
 
+class ScanProgressOut(BaseModel):
+    elapsed_seconds: float
+    processed: int | None
+    total: int | None
+    unit: str | None
+    file_path: str | None
+    detail: str | None
+    stage_remaining_seconds: float | None
+
+
 class AnalysisRunOut(BaseModel):
     analysis_run_id: UUID
     repository_id: UUID
@@ -62,11 +95,17 @@ class AnalysisRunOut(BaseModel):
     error_code: str | None
     error_message: str | None
     stats: dict | None
+    progress: ScanProgressOut | None = None
 
 
 class ScanQueued(BaseModel):
     analysis_run_id: UUID
     status: str = "QUEUED"
+
+
+class SymbolSuggestion(BaseModel):
+    symbol_id: UUID
+    qualified_name: str
 
 
 class SymbolOut(BaseModel):
@@ -160,6 +199,7 @@ class TransitiveResponse(BaseModel):
     depth: int
     relationships: list[RelationshipOut]
     truncated: bool
+    focus_reference_status_counts: dict[str, int] | None = None
 
 
 class PathResponse(BaseModel):

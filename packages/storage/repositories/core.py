@@ -9,7 +9,7 @@ from itertools import batched
 import psycopg
 from psycopg import sql
 from psycopg.types.json import Jsonb
-from sqlalchemy import Row, Table, case, func, insert, or_, select, update
+from sqlalchemy import Row, Select, Table, case, delete, func, insert, or_, select, update
 from sqlalchemy.orm import Session, load_only
 
 from packages.core.enums import (
@@ -37,6 +37,7 @@ from packages.storage.models.core import (
     SymbolRow,
     SymbolVersionRow,
 )
+from packages.storage.models.llm import LLMRequestLogRow
 
 
 def to_graph_node(sv: SymbolVersionRow, file_path: str, package: str | None = None) -> GraphNode:
@@ -108,8 +109,13 @@ class RepositoryStore:
         if self.s.scalar(stmt) is None:
             raise RepositoryNotFoundError(f"repository {repository_id} not found")
 
-    def find_by_local_path(self, local_path: str) -> RepositoryRow | None:
-        return self.s.scalar(select(RepositoryRow).where(RepositoryRow.local_path == local_path))
+    def find_by_local_path(self, local_path: str, *, folders: tuple[str, ...] = ()) -> RepositoryRow | None:
+        rows = self.s.scalars(select(RepositoryRow).where(RepositoryRow.local_path == local_path))
+        return next((row for row in rows if tuple((row.metadata_ or {}).get("scan_folders", ())) == folders), None)
+
+    def delete_index(self, repository_id: uuid.UUID) -> None:
+        self.s.execute(delete(LLMRequestLogRow).where(LLMRequestLogRow.repository_id == repository_id))
+        self.s.execute(delete(RepositoryRow).where(RepositoryRow.id == repository_id))
 
     def list(self, *, limit: int = 100, offset: int = 0) -> Sequence[RepositoryRow]:
         stmt = select(RepositoryRow).order_by(RepositoryRow.created_at).limit(limit).offset(offset)
@@ -203,8 +209,8 @@ class AnalysisRunStore:
     def __init__(self, session: Session) -> None:
         self.s = session
 
-    def create(self, repository_id: uuid.UUID) -> AnalysisRunRow:
-        row = AnalysisRunRow(repository_id=repository_id, status=AnalysisRunStatus.QUEUED)
+    def create(self, repository_id: uuid.UUID, *, selection: dict[str, list[str]] | None = None) -> AnalysisRunRow:
+        row = AnalysisRunRow(repository_id=repository_id, status=AnalysisRunStatus.QUEUED, selection=selection)
         self.s.add(row)
         self.s.flush()
         return row
@@ -278,6 +284,22 @@ class FileStore:
 
     def list(self, revision_id: uuid.UUID) -> Sequence[FileRow]:
         return self.s.scalars(select(FileRow).where(FileRow.revision_id == revision_id).order_by(FileRow.path)).all()
+
+    def snapshot_metadata(
+        self, revision_id: uuid.UUID,
+    ) -> Sequence[tuple[uuid.UUID, str, str, int, str, bool]]:
+        stmt = select(
+            FileRow.id, FileRow.path, FileRow.language, FileRow.size_bytes, FileRow.content_hash,
+            FileRow.content.is_not(None),
+        ).where(FileRow.revision_id == revision_id)
+        return [
+            (file_id, path, language, size, digest, has_content)
+            for file_id, path, language, size, digest, has_content in self.s.execute(stmt)
+        ]
+
+    def source_contents(self, ids: Sequence[uuid.UUID]) -> dict[uuid.UUID, str | None]:
+        stmt = select(FileRow.id, FileRow.content).where(FileRow.id.in_(ids))
+        return {file_id: content for file_id, content in self.s.execute(stmt)}
 
     def with_symbols_in_batches(
         self, revision_id: uuid.UUID, batch_size: int
@@ -383,15 +405,7 @@ class SymbolStore:
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[Sequence[SymbolVersionRow], int]:
-        stmt = select(SymbolVersionRow).where(SymbolVersionRow.revision_id == revision_id)
-        if query:
-            pattern = f"%{_escape_like(query)}%"
-            stmt = stmt.where(
-                or_(
-                    SymbolVersionRow.qualified_name.ilike(pattern, escape="\\"),
-                    SymbolVersionRow.name.ilike(pattern, escape="\\"),
-                )
-            )
+        stmt = self._matching_names(revision_id, query)
         if kinds:
             stmt = stmt.where(SymbolVersionRow.kind.in_([k.value for k in kinds]))
         if file_path:
@@ -399,6 +413,27 @@ class SymbolStore:
         total = self.s.scalar(select(func.count()).select_from(stmt.subquery())) or 0
         rows = self.s.scalars(stmt.order_by(SymbolVersionRow.qualified_name).limit(limit).offset(offset)).all()
         return rows, total
+
+    def suggest(self, revision_id: uuid.UUID, query: str | None) -> Sequence[SymbolVersionRow]:
+        kinds = (
+            (SymbolKind.CLASS, SymbolKind.INTERFACE, SymbolKind.ENUM, SymbolKind.METHOD, SymbolKind.CONSTRUCTOR)
+            if query else (SymbolKind.CLASS, SymbolKind.INTERFACE, SymbolKind.ENUM)
+        )
+        stmt = self._matching_names(revision_id, query).where(SymbolVersionRow.kind.in_([k.value for k in kinds]))
+        return self.s.scalars(stmt.order_by(SymbolVersionRow.qualified_name, SymbolVersionRow.id).limit(8)).all()
+
+    @staticmethod
+    def _matching_names(revision_id: uuid.UUID, query: str | None) -> Select[tuple[SymbolVersionRow]]:
+        stmt = select(SymbolVersionRow).where(SymbolVersionRow.revision_id == revision_id)
+        if not query:
+            return stmt
+        pattern = f"%{_escape_like(query)}%"
+        return stmt.where(
+            or_(
+                SymbolVersionRow.qualified_name.ilike(pattern, escape="\\"),
+                SymbolVersionRow.name.ilike(pattern, escape="\\"),
+            )
+        )
 
     def list_versions(self, revision_id: uuid.UUID) -> Sequence[SymbolVersionRow]:
         return self.s.scalars(select(SymbolVersionRow).where(SymbolVersionRow.revision_id == revision_id)).all()
@@ -439,12 +474,15 @@ class ReferenceStore:
             .order_by(SymbolReferenceRow.start_line)
         ).all()
 
-    def status_counts(self, revision_id: uuid.UUID) -> dict[str, int]:
-        rows = self.s.execute(
-            select(SymbolReferenceRow.resolution_status, func.count())
-            .where(SymbolReferenceRow.revision_id == revision_id)
-            .group_by(SymbolReferenceRow.resolution_status)
+    def status_counts(
+        self, revision_id: uuid.UUID, *, source_symbol_version_id: uuid.UUID | None = None,
+    ) -> dict[str, int]:
+        stmt = select(SymbolReferenceRow.resolution_status, func.count()).where(
+            SymbolReferenceRow.revision_id == revision_id
         )
+        if source_symbol_version_id is not None:
+            stmt = stmt.where(SymbolReferenceRow.source_symbol_version_id == source_symbol_version_id)
+        rows = self.s.execute(stmt.group_by(SymbolReferenceRow.resolution_status))
         return dict(rows.all())
 
     def by_ids(self, ids: Iterable[uuid.UUID]) -> dict[uuid.UUID, SymbolReferenceRow]:
