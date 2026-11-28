@@ -1,16 +1,112 @@
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from packages.core.config import get_settings
 from packages.core.enums import AnalysisStage
 from packages.ingestion.pipeline import ScanSummary
 from packages.ingestion.progress import ScanProgress
+from packages.llm.providers.fake import FakeLLMProvider
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "fixture-java-project"
 BASE = "/api/v1/repositories"
 PACKAGES = "src/main/java/com/example"
+
+
+def test_investigation_pdf_is_local_text_preview(client: TestClient) -> None:
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=300, height=300)
+    stream = DecodedStreamObject()
+    stream.set_data(b"BT /F1 12 Tf 20 150 Td (PaymentService refund report) Tj ET")
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    page[NameObject("/Resources")] = DictionaryObject({
+        NameObject("/Font"): DictionaryObject({
+            NameObject("/F1"): DictionaryObject({
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }),
+        }),
+    })
+    pdf = BytesIO()
+    writer.write(pdf)
+    headers = {"Content-Type": "application/pdf"}
+    url = "/api/v1/investigation-pdf"
+    assert client.post(url, content=pdf.getvalue(), headers=headers).json() == {
+        "text": "PaymentService refund report", "truncated": False,
+    }
+    assert client.post(url, content=b"not a PDF", headers=headers).status_code == 422
+    assert client.post(url, content=b"x" * (2 * 1024 * 1024 + 1), headers=headers).status_code == 413
+
+
+def test_investigation_asks_for_missing_details_without_calling_provider(
+    client: TestClient, scanned_fixture: ScanSummary, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = FakeLLMProvider()
+    monkeypatch.setattr("apps.api.routes.reasoning.build_provider", lambda _: provider)
+    response = client.post(f"{BASE}/{scanned_fixture.repository_id}/investigations", json={
+        "kind": "bug", "revision_id": str(scanned_fixture.revision_id), "share_report": True,
+    })
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "NEEDS_CLARIFICATION"
+    assert "actual behavior" in body["clarification"]["hint"] and not provider.requests
+
+
+@pytest.mark.parametrize("source_policy", ["SOURCE_ALLOWED", "METADATA_ONLY"])
+def test_investigation_builds_only_snapshot_anchored_diffs(
+    client: TestClient, scanned_fixture: ScanSummary, monkeypatch: pytest.MonkeyPatch, source_policy: str,
+) -> None:
+    monkeypatch.setenv("LLM_SOURCE_POLICY", source_policy)
+    get_settings.cache_clear()
+    url = f"{BASE}/{scanned_fixture.repository_id}"
+    revision = str(scanned_fixture.revision_id)
+    payment, = client.get(f"{url}/symbols", params={"q": "PaymentService.processPayment(Order)"}).json()["items"]
+    before = "        return charge(order.getAmount());"
+
+    def generate(request):
+        source = next(item for item in request.evidence_packet["evidence"] if item["type"] == "SOURCE_SNIPPET")
+        assert source["redacted"] == (source_policy == "METADATA_ONLY")
+        assert "PDF report about rejects" in request.user_prompt
+        return {
+            "task_type": "INVESTIGATION", "summary": "Investigate zero-value payment.",
+            "sections": [{
+                "heading": "Hypothesis", "content": "The payment path may need a guard.",
+                "evidence_ids": [source["evidence_id"]], "kind": "INTERPRETATION",
+            }],
+            "limitations": [], "confidence": "MEDIUM", "suggested_followups": ["Test a zero-value order."],
+            "edits": [
+                {"evidence_id": source["evidence_id"], "before": "not an indexed line", "after": "unverified"},
+                {"evidence_id": source["evidence_id"], "before": before, "after": "        return false;"},
+            ],
+        }
+
+    provider = FakeLLMProvider(generator=generate)
+    monkeypatch.setattr("apps.api.routes.reasoning.build_provider", lambda _: provider)
+    payload = {
+        "kind": "feature", "revision_id": revision, "target_symbol_id": payment["symbol_id"],
+        "expected": "Reject zero-value payments consistently.", "pdf_text": "PDF report about rejects",
+    }
+    assert client.post(f"{url}/investigations", json=payload).status_code == 422
+    assert not provider.requests
+    response = client.post(f"{url}/investigations", json={**payload, "share_report": True})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "COMPLETED" and body["revision_id"] == revision
+    assert body["evidence_packet"]["question"] is None and "edits" not in body["answer"]
+    assert any(item["symbol_version_id"] == payment["symbol_version_id"] for item in body["evidence_references"])
+    assert not body["validation"]["valid"]
+    diff = body["proposed_diff"]
+    if source_policy == "SOURCE_ALLOWED":
+        assert "@@ -13,5 +13,5 @@" in diff and f"-{before}" in diff and "+        return false;" in diff
+        assert "not an indexed line" not in diff
+    else:
+        assert not diff
+    source = client.get(f"{url}/symbols/{payment['symbol_id']}/source", params={"revision_id": revision})
+    assert before in source.json()["content"]
 
 
 def test_explorer_shell_and_assets_keep_existing_api_auth(client: TestClient, monkeypatch) -> None:

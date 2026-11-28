@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CodeGraph AI | Repository explorer</title>
   <link rel="stylesheet" href="/explorer-assets/styles.css?v=8">
-  <script type="module" src="/explorer-assets/explorer.js?v=7"></script>
+  <script type="module" src="/explorer-assets/explorer.js?v=8"></script>
 </head>
 <body>
   <header><h1>CodeGraph AI</h1><p>Java repository explorer</p></header>
@@ -155,6 +155,37 @@
         </div>
       </section>
     </div>
+    <section class="surface" aria-labelledby="investigation-title" id="investigation" hidden>
+      <h2 id="investigation-title">Investigate a bug or feature</h2>
+      <p>Use the active snapshot to find relevant code and review a proposed change. Nothing is applied or run.
+        An open symbol is used as context for the investigation.</p>
+      <form id="investigation-form">
+        <label for="investigation-kind">Report type</label>
+        <select id="investigation-kind">
+          <option value="bug">Bug report</option>
+          <option value="feature">Feature request</option>
+        </select>
+        <label for="investigation-expected">Expected behavior or acceptance criteria</label>
+        <textarea id="investigation-expected" maxlength="2000" rows="3"></textarea>
+        <label for="investigation-actual">Actual behavior or current limitation</label>
+        <textarea id="investigation-actual" maxlength="2000" rows="3"></textarea>
+        <label for="investigation-repro">Reproduction steps, failing test, stack trace, or constraints</label>
+        <textarea id="investigation-repro" maxlength="2000" rows="3"></textarea>
+        <label for="investigation-search">Class, method, or keywords to search (optional)</label>
+        <input id="investigation-search" maxlength="256">
+        <label for="investigation-pdf">Import text from a PDF (optional, up to 2 MiB)</label>
+        <input id="investigation-pdf" type="file" accept="application/pdf,.pdf">
+        <p id="investigation-pdf-status" role="status"></p>
+        <label for="investigation-text">PDF text preview (editable)</label>
+        <textarea id="investigation-text" maxlength="6000" rows="4"></textarea>
+        <label><input id="investigation-share" type="checkbox" required>
+          Send this report, including the preview text, to the configured reasoning provider.
+          Indexed source may also be sent if the server allows it.</label>
+        <button id="investigation-submit" type="submit">Investigate</button>
+      </form>
+      <p id="investigation-status" role="status"></p>
+      <div id="investigation-result"></div>
+    </section>
   </main>
 </body>
 </html>

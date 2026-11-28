@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from packages.llm.interfaces import TaskType
 
@@ -39,6 +39,23 @@ class ExplanationOutput(BaseModel):
     limitations: list[str] = Field(default_factory=list, max_length=20)
     confidence: Confidence
     suggested_followups: list[str] = Field(default_factory=list, max_length=5)
+
+
+class ProposedEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    evidence_id: str
+    before: str = Field(min_length=1, max_length=6000)
+    after: str = Field(max_length=6000)
+
+
+class InvestigationOutput(ExplanationOutput):
+    edits: list[ProposedEdit] = Field(default_factory=list, max_length=3, exclude=True)
+    _diff: str = PrivateAttr(default="")
+
+    @property
+    def diff(self) -> str:
+        return self._diff
 
 
 class ReviewSeverity(StrEnum):

@@ -84,7 +84,8 @@ export function setupAsk({ scope, openEvidence }) {
   return reset;
 }
 
-function renderAnswer(result, body, openEvidence) {
+export function renderAnswer(result, body, openEvidence) {
+  const anchor = (id) => `${result.id}-evidence-${id}`;
   const answer = body.answer;
   const packet = body.evidence_packet;
   const evidence = new Map((packet?.evidence || []).map((item) => [item.evidence_id, item]));
@@ -105,12 +106,17 @@ function renderAnswer(result, body, openEvidence) {
       if (!ids.length) add(group, "p", "No verified evidence links for this claim.");
       for (const id of ids) {
         const link = add(group, "a", ` Evidence: ${id}`);
-        link.href = `#ask-evidence-${id}`;
+        link.href = `#${anchor(id)}`;
         link.addEventListener("click", (event) => {
           event.preventDefault();
           cards.get(id)?.focus();
         });
       }
+    }
+    if (answer.suggested_followups?.length && body.task_type === "INVESTIGATION") {
+      add(result, "h4", "Suggested checks or missing information");
+      const list = add(result, "ol", "");
+      for (const followup of answer.suggested_followups) add(list, "li", followup);
     }
   }
   const limitations = [...new Set([
@@ -131,7 +137,7 @@ function renderAnswer(result, body, openEvidence) {
     const data = item.data ?? {};
     const row = add(list, "li", "");
     row.className = "call-list-item";
-    row.id = `ask-evidence-${item.evidence_id}`;
+    row.id = anchor(item.evidence_id);
     row.tabIndex = -1;
     cards.set(item.evidence_id, row);
     add(row, "p", `${item.evidence_id} · ${item.type.toLowerCase().replaceAll("_", " ")}`);

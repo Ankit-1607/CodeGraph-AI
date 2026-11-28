@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 
 from packages.core.config import Settings
 
-_LLM_PATH_MARKERS = ("/explanations/", "/questions", "/reviews")
+_LLM_PATH_MARKERS = ("/explanations/", "/questions", "/reviews", "/investigations")
 
 
 def _error(status: int, code: str, message: str) -> JSONResponse:

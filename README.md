@@ -262,6 +262,34 @@ curl -X POST "localhost:8000/api/v1/repositories/$REPO/symbols/<symbol_id>/expla
      -H 'content-type: application/json' -d '{"include_evidence_packet": true}'
 ```
 
+### Investigate a bug or feature and review a diff
+
+After selecting a repository with a completed snapshot, open **Investigate a bug
+or feature**. Choose **Bug report** or **Feature request**. Enter expected and
+actual behavior, reproduction steps or a failing test; for a feature, describe
+acceptance criteria and constraints. Open a relevant symbol or enter a class,
+method, or search phrase to narrow the investigation.
+
+You can import a text-based PDF (up to 2 MiB; first 10 pages and 6,000 characters).
+Extraction happens on the CodeGraph server, not at the model provider. Review
+and redact the editable preview before consenting to send the report to the
+configured provider. Scanned/image-only and encrypted PDFs are not supported;
+paste the relevant text instead. Jira import is not included.
+
+The result distinguishes indexed evidence from model hypotheses, and lists
+suggested checks or missing information. A proposed unified diff is restricted
+to exact original lines in existing indexed Java files. It requires
+`sourcePolicy="SOURCE_ALLOWED"`; with a hosted provider that shares bounded
+indexed source snippets. With `METADATA_ONLY`, you can still investigate but
+cannot obtain a diff. The offline `fake` provider exercises the evidence UI;
+it does not generate genuine fixes or feature implementations.
+
+Nothing is applied, committed, executed, or benchmarked. Confirm the proposal
+against your current checkout, run the suggested tests, and measure performance
+before making optimization claims. Applying a patch is a separate milestone.
+
+Focused checks: `uv run pytest tests/api/test_explorer.py tests/integration/test_llm_dependency_explanation.py`.
+
 ### Verify a scan without an LLM (PowerShell)
 
 From the project directory, copy the example environment file if you do not already have one.
