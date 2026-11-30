@@ -1,3 +1,4 @@
+import subprocess
 from io import BytesIO
 from pathlib import Path
 
@@ -8,13 +9,56 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from packages.core.config import get_settings
 from packages.core.enums import AnalysisStage
-from packages.ingestion.pipeline import ScanSummary
+from packages.ingestion.pipeline import ScanSummary, scan_local_repository
 from packages.ingestion.progress import ScanProgress
 from packages.llm.providers.fake import FakeLLMProvider
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "fixture-java-project"
 BASE = "/api/v1/repositories"
 PACKAGES = "src/main/java/com/example"
+
+
+def test_apply_reviewed_diff_requires_approval_and_preserves_index(
+    client: TestClient, session_factory, test_settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "Example.java"
+    original = b"class Example {\n    int value = 1;\n}\n"
+    source.write_bytes(original)
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True).stdout
+
+    git("init")
+    git("add", "Example.java")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Fixture")
+    head = git("rev-parse", "HEAD")
+    scan = scan_local_repository(tmp_path, session_factory=session_factory, settings=test_settings)
+    assert scan.status == "SUCCEEDED", scan.error
+    url = f"{BASE}/{scan.repository_id}/patches/apply"
+    diff = "--- a/Example.java\n+++ b/Example.java\n@@ -1,3 +1,3 @@\n class Example {\n-    int value = 1;\n+    int value = 7;\n }\n"
+    body = {"revision_id": str(scan.revision_id), "diff": diff, "approved": True}
+    with TestClient(client.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)) as local:
+        headers = {"Origin": "http://127.0.0.1:8000"}
+        assert local.post(url, json=body, headers=headers).status_code == 403
+        monkeypatch.setenv("APP_ENV", "development")
+        monkeypatch.setenv("ALLOW_LOCAL_REPOSITORY_PATHS", "true")
+        monkeypatch.setenv("ALLOW_LOCAL_PATCH_APPLY", "true")
+        get_settings.cache_clear()
+        assert local.post(url, json=body).status_code == 403
+        assert local.post(url, json={**body, "approved": False}, headers=headers).status_code == 422
+        bad = local.post(url, json={**body, "diff": diff.replace("Example.java", "../Example.java")}, headers=headers)
+        assert bad.status_code == 400
+        source.write_bytes(original + b"// local edit\n")
+        dirty = local.post(url, json=body, headers=headers)
+        assert dirty.status_code == 400 and "dirty" in dirty.json()["error"]["message"]
+        source.write_bytes(original)
+        applied = local.post(url, json=body, headers=headers)
+        assert applied.status_code == 200, applied.text
+        assert applied.json() == {"changed_files": ["Example.java"]}
+        assert source.read_bytes().replace(b"\r\n", b"\n") == original.replace(b"value = 1", b"value = 7")
+        assert git("rev-parse", "HEAD") == head
+        assert git("diff", "--cached", "--name-only") == ""
+        assert local.get(f"{BASE}/{scan.repository_id}").json()["active_revision_id"] == str(scan.revision_id)
 
 
 def test_investigation_pdf_is_local_text_preview(client: TestClient) -> None:
@@ -71,6 +115,9 @@ def test_investigation_builds_only_snapshot_anchored_diffs(
         source = next(item for item in request.evidence_packet["evidence"] if item["type"] == "SOURCE_SNIPPET")
         assert source["redacted"] == (source_policy == "METADATA_ONLY")
         assert "PDF report about rejects" in request.user_prompt
+        revising = "Keep my manual null guard" in request.user_prompt
+        if revising:
+            assert "+        if (order == null) return false;" in request.user_prompt
         return {
             "task_type": "INVESTIGATION", "summary": "Investigate zero-value payment.",
             "sections": [{
@@ -80,7 +127,10 @@ def test_investigation_builds_only_snapshot_anchored_diffs(
             "limitations": [], "confidence": "MEDIUM", "suggested_followups": ["Test a zero-value order."],
             "edits": [
                 {"evidence_id": source["evidence_id"], "before": "not an indexed line", "after": "unverified"},
-                {"evidence_id": source["evidence_id"], "before": before, "after": "        return false;"},
+                {
+                    "evidence_id": source["evidence_id"], "before": before,
+                    "after": "        if (order == null) return false;\n" + before if revising else "        return false;",
+                },
             ],
         }
 
@@ -105,6 +155,20 @@ def test_investigation_builds_only_snapshot_anchored_diffs(
         assert "not an indexed line" not in diff
     else:
         assert not diff
+    revised = client.post(f"{url}/investigations", json={
+        **payload, "share_report": True, "diff_revision": {
+            "instruction": "Keep my manual null guard",
+            "draft": "--- a/Payment.java\n+++ b/Payment.java\n+        if (order == null) return false;\n",
+        },
+    })
+    if source_policy == "SOURCE_ALLOWED":
+        assert revised.status_code == 200, revised.text
+        assert "+        if (order == null) return false;" in revised.json()["proposed_diff"]
+        assert "Current draft diff" not in revised.text
+        assert len(provider.requests) == 2
+    else:
+        assert revised.status_code == 400 and "SOURCE_ALLOWED" in revised.json()["detail"]
+        assert len(provider.requests) == 1
     source = client.get(f"{url}/symbols/{payment['symbol_id']}/source", params={"revision_id": revision})
     assert before in source.json()["content"]
 

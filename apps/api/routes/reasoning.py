@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from io import BytesIO
+from ipaddress import ip_address
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request, status
@@ -14,6 +15,8 @@ from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
 from apps.api.dependencies import SessionDep, SettingsDep
+from packages.core.config import AppEnv, SourcePolicy
+from packages.ingestion.patches import apply_reviewed_diff
 from packages.llm.interfaces import LLMDisabledError, LLMError
 from packages.llm.orchestration.investigation import investigate
 from packages.llm.orchestration.query_service import (
@@ -55,6 +58,17 @@ class QuestionRequest(BaseModel):
     include_evidence_packet: bool = False
 
 
+class DiffRevision(BaseModel):
+    instruction: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+    draft: str = Field(min_length=1, max_length=40000)
+
+
+class ApplyInvestigationDiff(BaseModel):
+    revision_id: uuid.UUID
+    diff: str = Field(min_length=1, max_length=40000)
+    approved: Literal[True]
+
+
 class InvestigationRequest(BaseModel):
     kind: Literal["bug", "feature"]
     revision_id: uuid.UUID
@@ -65,6 +79,7 @@ class InvestigationRequest(BaseModel):
     reproduction: Annotated[str, StringConstraints(strip_whitespace=True, max_length=2000)] = ""
     pdf_text: Annotated[str, StringConstraints(strip_whitespace=True, max_length=MAX_PDF_TEXT)] = ""
     share_report: Literal[True]
+    diff_revision: DiffRevision | None = None
 
 
 class ValidationOut(BaseModel):
@@ -247,13 +262,19 @@ async def import_investigation_pdf(request: Request) -> dict[str, str | bool]:
 async def run_investigation(
     repository_id: uuid.UUID, body: InvestigationRequest, session: SessionDep, settings: SettingsDep,
 ) -> JSONResponse | InvestigationResponse:
+    details = {
+        "Expected behavior": body.expected, "Actual behavior": body.actual,
+        "Reproduction or evidence": body.reproduction, "PDF text": body.pdf_text,
+    }
+    if body.diff_revision:
+        if settings.llm_source_policy is not SourcePolicy.SOURCE_ALLOWED:
+            raise HTTPException(400, "Revising a code diff requires the server's SOURCE_ALLOWED policy.")
+        details["User's follow-up change request"] = body.diff_revision.instruction
+        details["Current draft diff (untrusted, not applied)"] = body.diff_revision.draft
     try:
         answer = await investigate(
             _service(session, settings), repository_id, body.revision_id, kind=body.kind,
-            details={
-                "Expected behavior": body.expected, "Actual behavior": body.actual,
-                "Reproduction or evidence": body.reproduction, "PDF text": body.pdf_text,
-            },
+            details=details,
             query=body.search_terms, target_symbol_id=body.target_symbol_id,
         )
     except LLMError as exc:
@@ -262,3 +283,29 @@ async def run_investigation(
     response = _to_response(answer, include_packet=True)
     diff = answer.output.diff if isinstance(answer.output, InvestigationOutput) else ""
     return InvestigationResponse(**response.model_dump(), proposed_diff=diff)
+
+
+def _loopback(value: str | None) -> bool:
+    try:
+        return value is not None and ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+@router.post("/repositories/{repository_id}/patches/apply")
+def apply_investigation_diff(
+    repository_id: uuid.UUID, body: ApplyInvestigationDiff, request: Request,
+    session: SessionDep, settings: SettingsDep,
+) -> dict[str, list[str]]:
+    if (
+        not settings.allow_local_patch_apply or not settings.allow_local_repository_paths
+        or settings.app_env is not AppEnv.DEVELOPMENT
+    ):
+        raise HTTPException(403, "Patch application is disabled. Enable ALLOW_LOCAL_PATCH_APPLY on a local dev server.")
+    if (
+        not request.client or not _loopback(request.client.host)
+        or not (_loopback(request.url.hostname) or request.url.hostname == "localhost")
+        or request.headers.get("origin") != f"{request.url.scheme}://{request.url.netloc}"
+    ):
+        raise HTTPException(403, "Apply the reviewed patch from the local CodeGraph browser tab.")
+    return {"changed_files": apply_reviewed_diff(session, settings, repository_id, body.revision_id, body.diff)}

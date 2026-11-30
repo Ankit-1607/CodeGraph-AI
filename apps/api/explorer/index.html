@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CodeGraph AI | Repository explorer</title>
   <link rel="stylesheet" href="/explorer-assets/styles.css?v=8">
-  <script type="module" src="/explorer-assets/explorer.js?v=8"></script>
+  <script type="module" src="/explorer-assets/explorer.js?v=9"></script>
 </head>
 <body>
   <header><h1>CodeGraph AI</h1><p>Java repository explorer</p></header>
@@ -157,7 +157,7 @@
     </div>
     <section class="surface" aria-labelledby="investigation-title" id="investigation" hidden>
       <h2 id="investigation-title">Investigate a bug or feature</h2>
-      <p>Use the active snapshot to find relevant code and review a proposed change. Nothing is applied or run.
+      <p>Use the active snapshot to find relevant code and review a proposed change. Nothing is applied without approval.
         An open symbol is used as context for the investigation.</p>
       <form id="investigation-form">
         <label for="investigation-kind">Report type</label>
@@ -185,6 +185,23 @@
       </form>
       <p id="investigation-status" role="status"></p>
       <div id="investigation-result"></div>
+      <section id="investigation-review" aria-labelledby="investigation-review-title" hidden>
+        <h3 id="investigation-review-title">Review the proposed diff</h3>
+        <p>Changes are applied only after confirmation. Git checks whether the diff applies; it does not verify correctness.</p>
+        <label for="investigation-draft">Editable unified diff</label>
+        <textarea id="investigation-draft" rows="14" cols="100" wrap="off" maxlength="40000" spellcheck="false"></textarea>
+        <button id="investigation-download" type="button">Download .diff</button>
+        <button id="investigation-restore" type="button" hidden>Restore previous draft</button>
+        <button id="investigation-apply" type="button">Apply reviewed diff to checkout</button>
+        <form id="investigation-followup-form">
+          <label for="investigation-followup">What should the AI change?</label>
+          <textarea id="investigation-followup" maxlength="2000" rows="3" required></textarea>
+          <label><input id="investigation-followup-share" type="checkbox" required>
+            Send the original report, current diff (including my edits), and follow-up to the reasoning provider.</label>
+          <button id="investigation-revise" type="submit">Revise diff</button>
+        </form>
+        <p id="investigation-review-status" role="status"></p>
+      </section>
     </section>
   </main>
 </body>

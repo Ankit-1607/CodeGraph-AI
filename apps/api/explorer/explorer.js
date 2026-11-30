@@ -1,6 +1,6 @@
 import { callNeighborhood, renderCallGraph } from "./dependency-graph.js?v=1";
 import { setupAsk } from "./ask.js?v=3";
-import { setupInvestigation } from "./investigation.js?v=1";
+import { setupInvestigation } from "./investigation.js?v=2";
 
 const byId = (id) => document.getElementById(id);
 const say = (id, text) => {

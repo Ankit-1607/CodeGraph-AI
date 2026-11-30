@@ -15,7 +15,7 @@ PROMPT_VERSIONS: dict[TaskType, str] = {
     TaskType.ARCHITECTURE_EXPLANATION: "architecture_explanation_v1",
     TaskType.IMPACT_EXPLANATION: "impact_explanation_v1",
     TaskType.CODE_DISCOVERY: "code_discovery_v1",
-    TaskType.INVESTIGATION: "investigation_v1",
+    TaskType.INVESTIGATION: "investigation_v2",
     TaskType.CODE_REVIEW: "code_review_v1",
     TaskType.GIT_EXPLANATION: "git_explanation_v1",
 }

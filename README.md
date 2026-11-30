@@ -284,9 +284,26 @@ indexed source snippets. With `METADATA_ONLY`, you can still investigate but
 cannot obtain a diff. The offline `fake` provider exercises the evidence UI;
 it does not generate genuine fixes or feature implementations.
 
-Nothing is applied, committed, executed, or benchmarked. Confirm the proposal
-against your current checkout, run the suggested tests, and measure performance
-before making optimization claims. Applying a patch is a separate milestone.
+Generating a proposal doesn't edit, commit, execute, or benchmark anything.
+Confirm the proposal against your current checkout, run the suggested tests
+manually, and measure performance before making optimization claims.
+
+Edit the unified diff in the review panel, then choose **Download .diff** to save
+exactly the current text. Manual edits are not validated. To ask the AI for a
+revision, enter a follow-up and explicitly approve sending the original report
+and current draft, including your edits. The new proposal is still anchored to
+the same indexed snapshot. You can restore the previous draft after a successful
+revision. Download drafts you want to keep before switching repositories or
+reloading the page.
+
+To enable **Apply reviewed diff to checkout**, run the API on loopback in
+development with `ALLOW_LOCAL_REPOSITORY_PATHS=true` and `ALLOW_LOCAL_PATCH_APPLY=true`.
+Review the exact draft and confirm before CodeGraph writes to the indexed Git
+checkout. Only existing tracked Java files from the active snapshot are eligible.
+CodeGraph refuses staged, dirty or stale target files and requires the diff to
+pass Git's check first. Don't edit or switch the checkout during application.
+Changes are left unstaged and uncommitted. No tests or benchmarks run, and the
+index is unchanged until you refresh it. Keep this setting off for shared servers.
 
 Focused checks: `uv run pytest tests/api/test_explorer.py tests/integration/test_llm_dependency_explanation.py`.
 
