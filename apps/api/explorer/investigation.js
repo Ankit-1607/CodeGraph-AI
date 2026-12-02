@@ -1,4 +1,5 @@
 import { renderAnswer } from "./ask.js?v=3";
+import { renderDiff } from "./diff-view.js";
 
 export function setupInvestigation({ scope, openEvidence }) {
   const field = (name) => document.getElementById(`investigation-${name}`);
@@ -8,8 +9,15 @@ export function setupInvestigation({ scope, openEvidence }) {
   const followupForm = field("followup-form"), shareFollowup = field("followup-share");
   const revise = field("revise"), download = field("download"), restore = field("restore");
   const apply = field("apply");
+  const preview = field("diff-preview");
   const reviewStatus = field("review-status");
   let request, pdfRequest, original, previousDraft, applied;
+  let previewTimer;
+
+  function updatePreview() {
+    clearTimeout(previewTimer);
+    renderDiff(preview, draft.value);
+  }
 
   function syncControls() {
     const busy = Boolean(request);
@@ -26,16 +34,21 @@ export function setupInvestigation({ scope, openEvidence }) {
     applied = false;
     followupForm.reset();
     draft.value = reviewStatus.textContent = "";
+    updatePreview();
+    field("edit-diff").open = false;
     review.hidden = restore.hidden = true;
   }
 
   draft.addEventListener("input", () => {
     shareFollowup.checked = false;
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(updatePreview, 150);
     syncControls();
   });
   followup.addEventListener("input", () => { shareFollowup.checked = false; });
   restore.addEventListener("click", () => {
     draft.value = previousDraft;
+    updatePreview();
     previousDraft = null;
     restore.hidden = true;
     shareFollowup.checked = false;
@@ -176,6 +189,7 @@ export function setupInvestigation({ scope, openEvidence }) {
           original = { path, payload };
         }
         draft.value = body.proposed_diff;
+        updatePreview();
         review.hidden = false;
       } else if (revising) {
         reviewStatus.textContent = "No revised diff was returned. Your draft was kept.";

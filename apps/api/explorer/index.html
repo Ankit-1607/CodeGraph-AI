@@ -4,11 +4,22 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CodeGraph AI | Repository explorer</title>
-  <link rel="stylesheet" href="/explorer-assets/styles.css?v=8">
-  <script type="module" src="/explorer-assets/explorer.js?v=9"></script>
+  <script src="/explorer-assets/theme.js"></script>
+  <link rel="stylesheet" href="/explorer-assets/styles.css?v=9">
+  <script type="module" src="/explorer-assets/explorer.js?v=10"></script>
 </head>
 <body>
-  <header><h1>CodeGraph AI</h1><p>Java repository explorer</p></header>
+  <header>
+    <div><h1>CodeGraph AI</h1><p>Java repository explorer</p></div>
+    <div class="controls">
+      <label for="theme">Theme</label>
+      <select id="theme">
+        <option value="system">System</option>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </select>
+    </div>
+  </header>
   <main>
     <section class="surface" aria-labelledby="repository-title">
       <h2 id="repository-title">Repository</h2>
@@ -188,11 +199,17 @@
       <section id="investigation-review" aria-labelledby="investigation-review-title" hidden>
         <h3 id="investigation-review-title">Review the proposed diff</h3>
         <p>Changes are applied only after confirmation. Git checks whether the diff applies; it does not verify correctness.</p>
-        <label for="investigation-draft">Editable unified diff</label>
-        <textarea id="investigation-draft" rows="14" cols="100" wrap="off" maxlength="40000" spellcheck="false"></textarea>
-        <button id="investigation-download" type="button">Download .diff</button>
-        <button id="investigation-restore" type="button" hidden>Restore previous draft</button>
-        <button id="investigation-apply" type="button">Apply reviewed diff to checkout</button>
+        <div id="investigation-diff-preview"></div>
+        <details id="investigation-edit-diff" class="diff-editor">
+          <summary>Edit unified diff</summary>
+          <label class="visually-hidden" for="investigation-draft">Editable unified diff</label>
+          <textarea id="investigation-draft" rows="12" wrap="off" maxlength="40000" spellcheck="false"></textarea>
+        </details>
+        <div class="controls diff-actions">
+          <button id="investigation-download" type="button">Download .diff</button>
+          <button id="investigation-restore" type="button" hidden>Restore previous draft</button>
+          <button id="investigation-apply" type="button">Apply reviewed diff to checkout</button>
+        </div>
         <form id="investigation-followup-form">
           <label for="investigation-followup">What should the AI change?</label>
           <textarea id="investigation-followup" maxlength="2000" rows="3" required></textarea>

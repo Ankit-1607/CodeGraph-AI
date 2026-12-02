@@ -288,13 +288,18 @@ Generating a proposal doesn't edit, commit, execute, or benchmark anything.
 Confirm the proposal against your current checkout, run the suggested tests
 manually, and measure performance before making optimization claims.
 
-Edit the unified diff in the review panel, then choose **Download .diff** to save
-exactly the current text. Manual edits are not validated. To ask the AI for a
-revision, enter a follow-up and explicitly approve sending the original report
-and current draft, including your edits. The new proposal is still anchored to
+Review changes file by file. Expand or collapse each file to see its hunks,
+old and new line numbers, and additions and deletions. Open **Edit unified diff**
+to make changes; the preview updates as you type. **Download .diff** saves
+exactly the current draft. The preview does not validate whether a patch can
+be applied. To ask the AI for a revision, enter a follow-up and approve sending
+the original report and current draft, including your edits. The new proposal is still anchored to
 the same indexed snapshot. You can restore the previous draft after a successful
 revision. Download drafts you want to keep before switching repositories or
 reloading the page.
+
+The header's **Theme** picker offers **System** (the default), **Light**, and
+**Dark**. Your choice is remembered in the same browser and app origin.
 
 To enable **Apply reviewed diff to checkout**, run the API on loopback in
 development with `ALLOW_LOCAL_REPOSITORY_PATHS=true` and `ALLOW_LOCAL_PATCH_APPLY=true`.
