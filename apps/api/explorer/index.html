@@ -6,11 +6,11 @@
   <title>CodeGraph AI | Repository explorer</title>
   <script src="/explorer-assets/theme.js"></script>
   <link rel="stylesheet" href="/explorer-assets/styles.css?v=9">
-  <script type="module" src="/explorer-assets/explorer.js?v=10"></script>
+  <script type="module" src="/explorer-assets/explorer.js?v=12"></script>
 </head>
 <body>
   <header>
-    <div><h1>CodeGraph AI</h1><p>Java repository explorer</p></div>
+    <div><h1>CodeGraph AI</h1><p>Source code repository explorer</p></div>
     <div class="controls">
       <label for="theme">Theme</label>
       <select id="theme">
@@ -38,24 +38,24 @@
       </div>
       <p id="index-action-status" role="status"></p>
       <div id="setup" hidden>
-        <p>Scan a Java checkout from this project's terminal, then refresh here. For a quick start:</p>
+        <p>Scan a local source checkout from this project's terminal, then refresh here. For a quick start:</p>
         <pre>uv run python -m scripts.scan_local_repo ./tests/fixtures/fixture-java-project</pre>
       </div>
     </section>
 
     <section class="surface" aria-labelledby="index-title">
       <details id="index-panel">
-        <summary id="index-title">Index a local Java checkout</summary>
+        <summary id="index-title">Index a local checkout</summary>
         <form id="index-form">
           <fieldset id="index-controls">
             <div id="checkout-path">
               <label for="checkout">Path on the CodeGraph AI server</label>
-              <input id="checkout" required maxlength="2048" placeholder="C:\repos\my-java-project">
+              <input id="checkout" required maxlength="2048" placeholder="C:\repos\my-project">
             </div>
             <div id="refresh-paths" hidden>
               <p id="refresh-target"></p>
               <p>Only selected paths are read from disk. Other files keep their indexed contents. Dependencies are rebuilt across the full snapshot.</p>
-              <label for="refresh-files">Java file paths relative to the checkout (one per line)</label>
+              <label for="refresh-files">Source file paths relative to the checkout (one per line)</label>
               <textarea id="refresh-files" rows="3" spellcheck="false"></textarea>
               <button id="use-symbol-file" type="button" hidden>Use open symbol’s file</button>
               <label for="refresh-folders">Other folder paths (optional, one per line)</label>
@@ -85,7 +85,7 @@
           <fieldset id="search-controls" disabled>
             <label for="mode">Search by</label>
             <select id="mode">
-              <option value="name">Class or method name</option>
+              <option value="name">Symbol name</option>
               <option value="phrase">Feature description</option>
             </select>
             <label for="query">Search query</label>
@@ -182,7 +182,7 @@
         <textarea id="investigation-actual" maxlength="2000" rows="3"></textarea>
         <label for="investigation-repro">Reproduction steps, failing test, stack trace, or constraints</label>
         <textarea id="investigation-repro" maxlength="2000" rows="3"></textarea>
-        <label for="investigation-search">Class, method, or keywords to search (optional)</label>
+        <label for="investigation-search">Symbol name or keywords to search (optional)</label>
         <input id="investigation-search" maxlength="256">
         <label for="investigation-pdf">Import text from a PDF (optional, up to 2 MiB)</label>
         <input id="investigation-pdf" type="file" accept="application/pdf,.pdf">

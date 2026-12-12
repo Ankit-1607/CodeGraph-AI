@@ -178,7 +178,7 @@ def test_explorer_shell_and_assets_keep_existing_api_auth(client: TestClient, mo
     get_settings.cache_clear()
     page = client.get("/")
     assert page.status_code == 200
-    assert "Java repository explorer" in page.text
+    assert "Source code repository explorer" in page.text
     assert "frame-ancestors 'none'" in page.headers["Content-Security-Policy"]
     for asset in ("/explorer-assets/explorer.js", "/explorer-assets/styles.css"):
         assert asset in page.text

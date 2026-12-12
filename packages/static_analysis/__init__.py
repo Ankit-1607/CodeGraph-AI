@@ -15,10 +15,11 @@ from sqlalchemy.orm import Session
 from tree_sitter import Language as TSLanguage
 from tree_sitter import Node, Parser
 
-from packages.core.enums import SymbolKind
+from packages.core.enums import Language, SymbolKind
 from packages.graph.builder import RevisionGraph
 from packages.graph.loader import load_revision_graph
 from packages.graph.metrics import dependency_cycles
+from packages.ingestion.filters import detect_language
 from packages.storage.models.analysis import FindingRow
 from packages.storage.models.core import FileRow, SymbolVersionRow
 
@@ -148,7 +149,7 @@ def analyze_symbols(
                         "Introduce a parameter object or builder.",
                     )
                 )
-            if v.source_text:
+            if v.source_text and detect_language(path) is Language.JAVA:
                 cc, empty_catches = cyclomatic_complexity(v.source_text)
                 if cc > THRESHOLDS["HIGH_CYCLOMATIC_COMPLEXITY"]:
                     findings.append(

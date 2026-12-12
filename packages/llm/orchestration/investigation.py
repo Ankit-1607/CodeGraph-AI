@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from packages.embeddings import tokenize
 from packages.git_intelligence import history_for_path
+from packages.ingestion.filters import is_patch_source
 from packages.llm.interfaces import TaskType
 from packages.llm.orchestration.context_builder import EvidenceBuilder
 from packages.llm.orchestration.query_router import RoutingDecision
@@ -103,12 +104,11 @@ def validate_investigation(
             or packet.source_policy != "SOURCE_ALLOWED"
             or item.type is not EvidenceType.SOURCE_SNIPPET or item.redacted or item.data.get("truncated")
             or not item.start_line or not item.file_path or item.file_path in seen
-            or not re.fullmatch(r"[\w./-]+\.java", item.file_path, re.ASCII)
-            or any(part in {"", ".", ".."} for part in item.file_path.split("/"))
+            or not is_patch_source(item.file_path)
             or any(char in edit.before + edit.after for char in "\x00\r")
         ):
             report.valid = False
-            report.warnings.append("A proposed edit was omitted: it did not identify a supported, unique Java source span.")
+            report.warnings.append("A proposed edit was omitted: it did not identify a supported, unique source span.")
             continue
         original = item.data["content"].split("\n")
         before = edit.before.split("\n")

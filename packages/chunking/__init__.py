@@ -15,7 +15,8 @@ from packages.storage.models.analysis import CodeChunkRow
 from packages.storage.models.core import SymbolVersionRow
 
 CHUNKER_VERSION = "1"
-CHUNK_KINDS = {SymbolKind.METHOD, SymbolKind.CONSTRUCTOR, SymbolKind.CLASS, SymbolKind.INTERFACE, SymbolKind.ENUM}
+CHUNK_KINDS = {SymbolKind.FUNCTION, SymbolKind.METHOD, SymbolKind.CONSTRUCTOR,
+               SymbolKind.CLASS, SymbolKind.INTERFACE, SymbolKind.ENUM}
 _MAX_SOURCE_CHARS = 6000
 
 
@@ -78,7 +79,8 @@ def build_chunks(
             }
         )
         source = (
-            v.source_text if kind in {SymbolKind.METHOD, SymbolKind.CONSTRUCTOR} else _type_outline(v, members[v.id])
+            v.source_text if kind in {SymbolKind.FUNCTION, SymbolKind.METHOD, SymbolKind.CONSTRUCTOR}
+            else _type_outline(v, members[v.id])
         )
         node = graph.node(v.id)
         text = build_chunk_text(

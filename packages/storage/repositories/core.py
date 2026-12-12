@@ -380,7 +380,8 @@ class SymbolStore:
 
     def suggest(self, revision_id: uuid.UUID, query: str | None) -> Sequence[SymbolVersionRow]:
         kinds = (
-            (SymbolKind.CLASS, SymbolKind.INTERFACE, SymbolKind.ENUM, SymbolKind.METHOD, SymbolKind.CONSTRUCTOR)
+            (SymbolKind.CLASS, SymbolKind.INTERFACE, SymbolKind.ENUM, SymbolKind.METHOD, SymbolKind.CONSTRUCTOR,
+             SymbolKind.FUNCTION)
             if query else (SymbolKind.CLASS, SymbolKind.INTERFACE, SymbolKind.ENUM)
         )
         stmt = self._matching_names(revision_id, query).where(SymbolVersionRow.kind.in_([k.value for k in kinds]))

@@ -1,4 +1,4 @@
-import { callNeighborhood, renderCallGraph } from "./dependency-graph.js?v=1";
+import { callNeighborhood, renderCallGraph } from "./dependency-graph.js?v=2";
 import { setupAsk } from "./ask.js?v=3";
 import { setupInvestigation } from "./investigation.js?v=3";
 
@@ -237,6 +237,7 @@ async function selectRepository(repository) {
         run.status === "FAILED" && run.started_at && run.completed_at
           ? `Elapsed before failure: ${duration((timestamp(run.completed_at) - timestamp(run.started_at)) / 1000)}` : null,
         limited ? `File limit reached: ${limited} paths were skipped after the limit. Select a smaller scope or review MAX_REPOSITORY_FILES.` : null,
+        ...(run.stats?.resolver_warnings ?? []),
       ].filter(Boolean).join(" · "));
       if (running) refreshTimer = setTimeout(() => selectRepository(repository), 2000);
     } else {
@@ -275,7 +276,7 @@ function setIndexMode(mode) {
   byId("refresh-files").value = "";
   byId("refresh-folders").value = "";
   say("refresh-target", refreshing ? `Updating: ${state.repo.name}` : "");
-  say("index-title", refreshing ? "Update an existing index" : "Index a local Java checkout");
+  say("index-title", refreshing ? "Update an existing index" : "Index a local checkout");
   say("index-status", "");
   renderSelectedFolders();
 }
@@ -410,7 +411,7 @@ byId("index-form").addEventListener("submit", async (event) => {
   const folders = [...new Set([...selectedFolders, ...(refreshing ? pathLines("refresh-folders") : [])])];
   const files = refreshing ? [...new Set(pathLines("refresh-files"))] : [];
   if (refreshing && !folders.length && !files.length) {
-    say("index-status", "Enter a Java file path or select one or more folders.");
+    say("index-status", "Enter a source file path or select one or more folders.");
     return;
   }
   byId("index-controls").disabled = true;
@@ -532,7 +533,7 @@ async function find(append = false) {
           query, revision_id: state.revision, limit: pageSize, expand_graph: false,
         })
       : await api(scoped(`${url}/symbols`, {
-          q: query, limit: pageSize, offset, kind: ["CLASS", "INTERFACE", "ENUM", "METHOD", "CONSTRUCTOR"],
+          q: query, limit: pageSize, offset, kind: ["CLASS", "INTERFACE", "ENUM", "METHOD", "CONSTRUCTOR", "FUNCTION"],
         }), request.signal);
     if (request.signal.aborted) return;
     const items = mode === "phrase" ? result.hits : result.items;

@@ -13,6 +13,14 @@ def get_parser_for_language(language: Language) -> LanguageParser | None:
         from packages.parsers.java.parser import JavaParser
 
         return JavaParser()
+    if language is Language.PYTHON:
+        from packages.parsers.python import PythonParser
+
+        return PythonParser()
+    if language in {Language.JAVASCRIPT, Language.TYPESCRIPT}:
+        from packages.parsers.ecmascript import ECMAScriptParser
+
+        return ECMAScriptParser(language)
     return None
 
 

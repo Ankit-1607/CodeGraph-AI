@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import tempfile
 import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -40,6 +42,7 @@ from packages.ingestion.scanner import (
 )
 from packages.parsers.registry import get_parser_for_language
 from packages.resolvers.base import ResolutionOutput, SymbolKey
+from packages.resolvers.bindings import resolve_bindings
 from packages.resolvers.java.hybrid_resolver import JavaSemanticResolver
 from packages.storage.database import get_session_factory
 from packages.storage.models.core import FileRow, SymbolVersionRow
@@ -56,6 +59,7 @@ from packages.storage.repositories.core import (
 logger = logging.getLogger(__name__)
 
 _GRAPH_BATCH_SIZE = 2000
+_NATIVE_LANGUAGES = frozenset({Language.C, Language.CPP})
 _CALL_STAT_BY_STATUS = {
     ResolutionStatus.RESOLVED: "resolved_calls",
     ResolutionStatus.AMBIGUOUS: "ambiguous_calls",
@@ -69,6 +73,7 @@ _SOURCE_KINDS = {
     SymbolKind.METHOD,
     SymbolKind.CONSTRUCTOR,
     SymbolKind.FIELD,
+    SymbolKind.FUNCTION,
 }
 
 
@@ -92,7 +97,7 @@ class ScanSummary:
             f"Revision id: {self.revision_id}",
             f"Files discovered: {s.get('files_discovered', 0)}",
             f"Files skipped: {s.get('files_skipped', 0)}",
-            f"Java files parsed: {s.get('files_parsed', 0)} "
+            f"Source files parsed: {s.get('files_parsed', 0)} "
             f"(partial: {s.get('files_partial', 0)}, failed: {s.get('files_failed', 0)})",
             f"Classes: {s.get('classes', 0)}",
             f"Interfaces: {s.get('interfaces', 0)}",
@@ -228,7 +233,7 @@ def _execute(
     )
     refreshed = len(discovery.files)
     if selection is None and folders and not refreshed:
-        raise IngestionError("no eligible Java files were found in the selected folders")
+        raise IngestionError("no supported source files were found in the selected folders")
     skipped = dict(Counter(item.reason for item in discovery.skipped))
     if selected is not None:
         if skipped.keys() - {"unsupported_language"}:
@@ -268,18 +273,37 @@ def _execute(
     set_stage(AnalysisStage.PARSING)
     parsed: list[tuple[DiscoveredFile, ParsedFile, str]] = []
     monitor.emit("running", 0, file_count, "files parsed")
-    for count, f in enumerate(discovery.files, 1):
-        monitor.emit("running", count - 1, file_count, "files parsed", file_path=f.path)
+    def source_for(f: DiscoveredFile) -> str:
         if f.path in retained:
-            source = retained.pop(f.path)
-        elif selection is not None:
+            return retained.pop(f.path)
+        if selection is not None:
             path, exists = refresh_path(root, f.path)
             if not exists or path.as_posix() != f.path:
                 raise IngestionError("a selected file moved during refresh; retry after saving edits")
-            source = read_source(f, verify_hash=True)
-        else:
-            source = read_source(f)
-        parsed.append((f, _parse(f, source), source))
+            return read_source(f, verify_hash=True)
+        return read_source(f)
+
+    warnings: list[str] = []
+    with ExitStack() as stack:
+        native_files = [f for f in discovery.files if f.language in _NATIVE_LANGUAGES]
+        native_sources = {f.path: source_for(f) for f in native_files}
+        native = None
+        if native_sources:
+            from packages.parsers.native import NativeProject
+
+            stage = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="codegraph-native-"))).resolve()
+            native = NativeProject(root, stage, native_sources)
+            warnings.extend(native.warnings)
+        for count, f in enumerate(discovery.files, 1):
+            monitor.emit("running", count - 1, file_count, "files parsed", file_path=f.path)
+            if native is not None and f.path in native_sources:
+                source = native_sources.pop(f.path)
+                result = native.parse(source, f.path, f.language)
+            else:
+                source = source_for(f)
+                result = _parse(f, source)
+            parsed.append((f, result, source))
+    stats["files_by_language"] = dict(Counter(p.language.value for _, p, _ in parsed))
     stats["files_parsed"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.SUCCESS)
     stats["files_partial"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.PARTIAL)
     stats["files_failed"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.FAILED)
@@ -291,6 +315,7 @@ def _execute(
         (SymbolKind.INTERFACE, "interfaces"),
         (SymbolKind.ENUM, "enums"),
         (SymbolKind.METHOD, "methods"),
+        (SymbolKind.FUNCTION, "functions"),
         (SymbolKind.CONSTRUCTOR, "constructors"),
         (SymbolKind.FIELD, "fields"),
     ):
@@ -303,36 +328,56 @@ def _execute(
     )
 
     set_stage(AnalysisStage.RESOLVING)
-    resolver = JavaSemanticResolver(
-        mode=settings.java_resolver_mode,
-        jar_path=settings.java_resolver_jar,
-        timeout_seconds=settings.java_resolver_timeout_seconds,
-        max_files=settings.java_resolver_max_files,
-        max_source_bytes=settings.java_resolver_max_source_bytes,
-    )
-    resolution = resolver.resolve(
-        [p for _, p, _ in parsed],
-        sources={f.path: source for f, _, source in parsed},
-    )
+    java = [p for _, p, _ in parsed if p.language is Language.JAVA]
+    other = [p for _, p, _ in parsed if p.language is not Language.JAVA]
+    resolution = resolve_bindings(other) if other or not java else None
+    if java:
+        resolver = JavaSemanticResolver(
+            mode=settings.java_resolver_mode,
+            jar_path=settings.java_resolver_jar,
+            timeout_seconds=settings.java_resolver_timeout_seconds,
+            max_files=settings.java_resolver_max_files,
+            max_source_bytes=settings.java_resolver_max_source_bytes,
+        )
+        java_resolution = resolver.resolve(
+            java, sources={p.path: text for _, p, text in parsed if p.language is Language.JAVA},
+        )
+        if resolution is not None:
+            java_resolution.references.extend(resolution.references)
+            java_resolution.resolver_name = "multi-language"
+        resolution = java_resolution
+    assert resolution is not None
+    resolution.warnings.extend(warnings)
+    if any(p.language is Language.PYTHON for p in other):
+        resolution.warnings.append(
+            "Python uses static bindings; dynamic dispatch and uncertain imports may be unresolved."
+        )
+    if any(p.language in {Language.JAVASCRIPT, Language.TYPESCRIPT} for p in other):
+        resolution.warnings.append("JavaScript/TypeScript resolution uses explicit relative ES module bindings.")
     stats["resolution"] = resolution.status_counts()
     stats["resolver_name"] = resolution.resolver_name
     stats["resolver_version"] = resolution.resolver_version
     stats["resolver_warnings"] = resolution.warnings
     calls = sum(ref.reference_kind.value == "CALL" for _, p, _ in parsed for ref in p.references)
+    java_calls = calls if not other else sum(ref.reference_kind.value == "CALL" for p in java for ref in p.references)
     stats["resolver_coverage"] = {
-        "mode": settings.java_resolver_mode,
+        "mode": "mixed" if java and other else "static" if other else settings.java_resolver_mode,
         "call_sites": calls,
         "semantic_calls_reported": resolution.semantic_calls_reported,
         "semantic_calls_applied": resolution.semantic_calls_applied,
     }
-    coverage = (
-        f"Mode: {settings.java_resolver_mode}; "
-        f"semantic results for {resolution.semantic_calls_reported}/{calls} calls; "
-        f"semantic results applied to {resolution.semantic_calls_applied}/{calls} calls "
-        "(other calls retain lexical analysis)."
-    )
+    coverage = f"{calls} call sites analyzed."
+    if java:
+        unit = "Java calls" if other else "calls"
+        coverage += (
+            f" Java mode: {settings.java_resolver_mode}; semantic results for "
+            f"{resolution.semantic_calls_reported}/{java_calls} {unit}; applied to "
+            f"{resolution.semantic_calls_applied}/{java_calls} {unit} (other Java calls retain lexical analysis)."
+        )
     monitor.emit("completed", len(resolution.references), unit="references analyzed",
                  detail=" ".join([coverage, *resolution.warnings]))
+    has_non_java = bool(other)
+    del java, other
 
     set_stage(AnalysisStage.GRAPH)
     edge_stats = _persist_references_and_edges(session, rev_id, parsed, file_rows, key_to_version, resolution, monitor)
@@ -347,7 +392,10 @@ def _execute(
     graph = load_revision_graph(session, rev_id)
     analysis = analyze_revision(session, repo_id, rev_id, graph=graph)
     stats.update(analysis)
-    monitor.emit("completed", file_count, file_count, "files analyzed", f"{analysis['findings']} static findings.")
+    detail = f"{analysis['findings']} static findings."
+    if has_non_java:
+        detail += " Java-specific rules are not run on other languages."
+    monitor.emit("completed", file_count, file_count, "files analyzed", detail)
 
     set_stage(AnalysisStage.INDEXING)
     if settings.embeddings_enabled:
@@ -465,20 +513,23 @@ def _persist_symbols(
     file_rows: dict[str, FileRow],
     settings: Settings,
 ) -> dict[SymbolKey, SymbolVersionRow]:
-    wanted: dict[str, SymbolKind] = {}
+    wanted: dict[Language, dict[str, SymbolKind]] = {}
     key_to_stable: dict[SymbolKey, str] = {}
     for f, p, _ in parsed:
+        language_symbols = wanted.setdefault(p.language, {})
         for sym in p.symbols:
             stable = f"{p.language.value}:{sym.kind.value}:{sym.qualified_name}"
             n = 2
-            while stable in wanted:  # duplicate FQN within one revision (e.g. erased overloads)
+            while stable in language_symbols:  # duplicate FQN within one revision (e.g. erased overloads)
                 stable = f"{p.language.value}:{sym.kind.value}:{sym.qualified_name}#{n}"
                 n += 1
-            wanted[stable] = sym.kind
+            language_symbols[stable] = sym.kind
             key_to_stable[(f.path, sym.local_id)] = stable
 
-    language = next((p.language.value for _, p, _ in parsed), Language.JAVA.value)
-    symbols = SymbolStore(session).get_or_create_symbols(repo_id, language, wanted)
+    store = SymbolStore(session)
+    symbols = {}
+    for language, language_symbols in wanted.items():
+        symbols.update(store.get_or_create_symbols(repo_id, language.value, language_symbols))
 
     versions: dict[SymbolKey, SymbolVersionRow] = {}
     for f, p, source in parsed:

@@ -13,11 +13,12 @@ from sqlalchemy.orm import Session
 
 from packages.core.config import Settings
 from packages.core.exceptions import IngestionError
+from packages.ingestion.filters import is_patch_source
 from packages.ingestion.scanner import refresh_path
 from packages.ingestion.service import local_checkout_root
 from packages.storage.repositories.core import AnalysisRunStore, FileStore, RepositoryStore, RevisionStore
 
-_OLD = re.compile(r"--- a/([\w./-]+\.java)", re.ASCII)
+_OLD = re.compile(r"--- a/(.+)")
 _HUNK = re.compile(r"@@ -[0-9]{1,9}(?:,([0-9]{1,9}))? \+[0-9]{1,9}(?:,([0-9]{1,9}))? @@(?: .*)?")
 
 
@@ -29,15 +30,14 @@ def patch_paths(diff: str) -> list[str]:
     paths: list[str] = []
     while line is not None:
         match = _OLD.fullmatch(line)
-        if not match:
-            raise IngestionError("Only unified diffs that edit existing Java files are supported.")
+        if not match or not is_patch_source(match[1]):
+            raise IngestionError("Use a unified diff for existing supported source files with safe relative paths.")
         path = match[1]
         if (
             len(paths) >= 3 or path.casefold() in {p.casefold() for p in paths}
-            or any(part in {"", ".", ".."} or part.endswith(".") for part in path.split("/"))
             or next(lines, None) != f"+++ b/{path}"
         ):
-            raise IngestionError("Use at most three distinct existing Java files, with no renames or unsafe paths.")
+            raise IngestionError("Use at most three distinct existing source files, with no renames.")
         paths.append(path)
         line = next(lines, None)
         changed = False
