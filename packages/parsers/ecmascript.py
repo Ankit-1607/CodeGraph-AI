@@ -33,16 +33,19 @@ _SHADOWING_FIELDS = {
 }
 
 
-def _text(node: Node) -> str:
-    return (node.text or b"").decode()
+def _text(data: bytes, node: Node) -> str:
+    return data[node.start_byte:node.end_byte].decode()
 
 
 def _location(node: Node) -> SourceLocation:
+    # Use tuple access, as in the Java parser; Point attribute access crashed on Windows.
+    start_line, start_column = node.start_point
+    end_line, end_column = node.end_point
     return SourceLocation(
-        start_line=node.start_point.row + 1,
-        end_line=node.end_point.row + 1,
-        start_column=node.start_point.column,
-        end_column=node.end_point.column,
+        start_line=start_line + 1,
+        end_line=end_line + 1,
+        start_column=start_column,
+        end_column=end_column,
     )
 
 
@@ -54,12 +57,12 @@ def _walk(root: Node):
         stack.extend(reversed(node.named_children))
 
 
-def _pattern_names(pattern: Node):
+def _pattern_names(data: bytes, pattern: Node):
     if pattern.type in {"identifier", "shorthand_property_identifier_pattern"}:
-        yield _text(pattern)
+        yield _text(data, pattern)
     elif pattern.type in {"array_pattern", "object_pattern", "rest_pattern", "formal_parameters"}:
         for child in pattern.named_children:
-            yield from _pattern_names(child)
+            yield from _pattern_names(data, child)
     else:
         field = {
             "pair_pattern": "value",
@@ -69,11 +72,10 @@ def _pattern_names(pattern: Node):
             "required_parameter": "pattern",
         }.get(pattern.type)
         if field and (child := pattern.child_by_field_name(field)):
-            yield from _pattern_names(child)
+            yield from _pattern_names(data, child)
 
 
-def _relative(path: str, node: Node) -> str | None:
-    text = _text(node)
+def _relative(path: str, text: str) -> str | None:
     if text[:1] not in {"'", '"'} or "\\" in text or not text[1:-1].startswith(("./", "../")):
         return None
     target = posixpath.normpath(posixpath.join(posixpath.dirname(path), text[1:-1]))
@@ -97,7 +99,10 @@ class ECMAScriptParser:
                 else tree_sitter_typescript.language_typescript()
             )
         )
-        root = Parser(Grammar(grammar)).parse(source.encode()).root_node
+        data = source.encode()
+        parser = Parser(Grammar(grammar))
+        tree = parser.parse(data)
+        root = tree.root_node
         file = ParsedFile(
             path=path,
             language=self.language,
@@ -141,18 +146,19 @@ class ECMAScriptParser:
                 and any(child.type == "const" for child in node.parent.children)
             )
             if node.type == "formal_parameters":
-                shadowed.update(_pattern_names(node))
+                shadowed.update(_pattern_names(data, node))
             elif not const_function and (field := _SHADOWING_FIELDS.get(node.type)):
                 # Over-approximate shadowing; a missed edge is preferable to binding the wrong call.
                 if pattern := node.child_by_field_name(field):
-                    shadowed.update(_pattern_names(pattern))
+                    shadowed.update(_pattern_names(data, pattern))
             elif node.type == "import_statement":
                 spec = node.child_by_field_name("source")
                 if spec is None:
                     continue
-                target = _relative(path, spec)
-                file.imports.append(_text(spec))
-                ref(node, ReferenceKind.IMPORT, _text(spec), module, module=target, export="")
+                text = _text(data, spec)
+                target = _relative(path, text)
+                file.imports.append(text)
+                ref(node, ReferenceKind.IMPORT, text, module, module=target, export="")
                 if target is None or any(child.type == "type" for child in node.children):
                     continue
                 clause = next((child for child in node.named_children if child.type == "import_clause"), None)
@@ -160,9 +166,9 @@ class ECMAScriptParser:
                     continue
                 for child in clause.named_children:
                     if child.type == "identifier":
-                        bindings[_text(child)].append((target, "default"))
+                        bindings[_text(data, child)].append((target, "default"))
                     elif child.type == "namespace_import" and child.named_children:
-                        bindings[_text(child.named_children[-1])].append((target, "*"))
+                        bindings[_text(data, child.named_children[-1])].append((target, "*"))
                     elif child.type == "named_imports":
                         for item in child.named_children:
                             name = item.child_by_field_name("name")
@@ -172,7 +178,7 @@ class ECMAScriptParser:
                                 and alias is not None
                                 and not any(c.type == "type" for c in item.children)
                             ):
-                                bindings[_text(alias)].append((target, _text(name)))
+                                bindings[_text(data, alias)].append((target, _text(data, name)))
             elif const_function or node.type in _DECLARATIONS:
                 name_node = node.child_by_field_name("name")
                 if name_node is None or (const_function and name_node.type != "identifier"):
@@ -181,7 +187,7 @@ class ECMAScriptParser:
                 while parent is not None and parent.id not in declarations:
                     parent = parent.parent
                 owner = declarations.get(parent.id, module) if parent is not None else module
-                name = _text(name_node)
+                name = _text(data, name_node)
                 symbol = ParsedSymbol(
                     local_id=str(len(file.symbols)),
                     name=name,
@@ -208,7 +214,7 @@ class ECMAScriptParser:
                 file.symbols.append(symbol)
             elif node.type in {"function_expression", "generator_function"}:
                 if name := node.child_by_field_name("name"):
-                    shadowed.add(_text(name))
+                    shadowed.add(_text(data, name))
 
         for symbol in declarations.values():
             if symbol.name in shadowed:
@@ -224,11 +230,11 @@ class ECMAScriptParser:
             while parent is not None and parent.id not in declarations:
                 parent = parent.parent
             owner = declarations.get(parent.id, module) if parent is not None else module
-            name, member = _text(function), ""
+            name, member = _text(data, function), ""
             if function.type == "member_expression":
                 receiver, prop = (function.child_by_field_name(field) for field in ("object", "property"))
                 if receiver is not None and receiver.type == "identifier" and prop is not None:
-                    name, member = _text(receiver), _text(prop)
+                    name, member = _text(data, receiver), _text(data, prop)
             meta: dict[str, object] = {}
             options = bindings.get(name, ())
             if name not in shadowed and len(options) == 1:
@@ -237,5 +243,5 @@ class ECMAScriptParser:
                     meta["target"] = export
                 elif target and (export == "*") == bool(member):
                     meta = {"module": target, "export": member or export}
-            ref(node, ReferenceKind.CALL, _text(function), owner, **meta)
+            ref(node, ReferenceKind.CALL, _text(data, function), owner, **meta)
         return file
