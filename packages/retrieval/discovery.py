@@ -56,7 +56,7 @@ async def discover(
             if ref is None:
                 continue
             builder._add_source_for(b, ref, max_lines=40)
-            if ref.kind in {"METHOD", "CONSTRUCTOR"}:
+            if ref.kind in {"FUNCTION", "METHOD", "CONSTRUCTOR"}:
                 callees = svc.registry.invoke(ctx, "get_callees", SymbolRequest(symbol_id=ref.symbol_version_id))
                 for rel in callees.relationships[:5]:
                     b.add_edge(rel, depth=1)

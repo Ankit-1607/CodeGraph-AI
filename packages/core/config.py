@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     max_symbol_source_chars: int = Field(default=20_000, gt=0)
     # Registering arbitrary local filesystem paths over HTTP is a dev-only convenience.
     allow_local_repository_paths: bool = False
+    allow_local_patch_apply: bool = False
     java_resolver_mode: Literal["auto", "lexical", "javaparser"] = "auto"
     lexical_scan_batch_files: int = Field(default=0, ge=0, le=500)
     java_resolver_jar: Path = Path("packages/resolvers/java/worker/target/codegraph-java-resolver.jar")

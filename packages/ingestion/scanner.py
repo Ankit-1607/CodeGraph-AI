@@ -61,10 +61,10 @@ def refresh_path(root: Path, raw: str, *, folder: bool = False) -> tuple[Path, b
         not part or part.endswith((".", " ")) or ":" in part or "\0" in part or is_ignored_dir(part)
         for part in parts
     ):
-        raise IngestionError("select repository-relative Java files or folders; ignored paths are not allowed")
+        raise IngestionError("select repository-relative source files or folders; ignored paths are not allowed")
     relative = Path(*parts)
     if not folder and detect_language(relative.as_posix()) not in SUPPORTED_LANGUAGES:
-        raise IngestionError("select a Java source file")
+        raise IngestionError("select a supported source file")
     path = root
     try:
         for idx, part in enumerate(parts):
@@ -105,12 +105,12 @@ def prepare_refresh(
             if not exists and not (
                 any(old.is_relative_to(path) for old in indexed) if folder else path in indexed
             ):
-                raise IngestionError("a selected path does not exist and has no previously indexed Java source")
+                raise IngestionError("a selected path does not exist and has no previously indexed source")
             selected.add(path)
             if exists:
                 existing.add(path)
     if not (selected_folders or selected_files):
-        raise IngestionError("select at least one Java file or folder to refresh")
+        raise IngestionError("select at least one source file or folder to refresh")
     roots = frozenset(path for path in existing_folders if not any(p in existing_folders for p in path.parents))
     files = frozenset(path for path in existing_files if not any(path.is_relative_to(p) for p in roots))
     return RefreshPaths(frozenset(selected_folders), frozenset(selected_files)), RefreshPaths(roots, files)

@@ -8,10 +8,11 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from itertools import batched
 from pathlib import Path
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
 
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -42,6 +43,7 @@ from packages.ingestion.scanner import (
 )
 from packages.parsers.registry import get_parser_for_language
 from packages.resolvers.base import DerivedEdge, ResolvedReference, SymbolKey
+from packages.resolvers.bindings import BindingIndex, resolve_bindings
 from packages.resolvers.java.hybrid_resolver import JavaSemanticResolver
 from packages.resolvers.java.resolver import JavaResolver
 from packages.storage.database import get_session_factory
@@ -60,11 +62,13 @@ logger = logging.getLogger(__name__)
 
 _GRAPH_BATCH_SIZE = 2000
 _SOURCE_BATCH_SIZE = 500
+_NATIVE_LANGUAGES = frozenset({Language.C, Language.CPP})
 _SYMBOL_STATS = (
     (SymbolKind.CLASS, "classes"),
     (SymbolKind.INTERFACE, "interfaces"),
     (SymbolKind.ENUM, "enums"),
     (SymbolKind.METHOD, "methods"),
+    (SymbolKind.FUNCTION, "functions"),
     (SymbolKind.CONSTRUCTOR, "constructors"),
     (SymbolKind.FIELD, "fields"),
 )
@@ -81,6 +85,7 @@ _SOURCE_KINDS = {
     SymbolKind.METHOD,
     SymbolKind.CONSTRUCTOR,
     SymbolKind.FIELD,
+    SymbolKind.FUNCTION,
 }
 
 
@@ -104,7 +109,7 @@ class ScanSummary:
             f"Revision id: {self.revision_id}",
             f"Files discovered: {s.get('files_discovered', 0)}",
             f"Files skipped: {s.get('files_skipped', 0)}",
-            f"Java files parsed: {s.get('files_parsed', 0)} "
+            f"Source files parsed: {s.get('files_parsed', 0)} "
             f"(partial: {s.get('files_partial', 0)}, failed: {s.get('files_failed', 0)})",
             f"Classes: {s.get('classes', 0)}",
             f"Interfaces: {s.get('interfaces', 0)}",
@@ -244,7 +249,7 @@ def _execute(
     )
     refreshed = len(discovery.files)
     if selection is None and folders and not refreshed:
-        raise IngestionError("no eligible Java files were found in the selected folders")
+        raise IngestionError("no supported source files were found in the selected folders")
     skipped = dict(Counter(item.reason for item in discovery.skipped))
     if selected is not None:
         if skipped.keys() - {"unsupported_language"}:
@@ -295,8 +300,39 @@ def _execute(
                 source = read_source(f, verify_hash=bool(batch_size) or selection is not None)
             yield f, source
 
-    build_graph = _batched_lexical_graph if batch_size else _in_memory_graph
-    stats.update(build_graph(session, set_stage, repo_id, rev_id, discovery.files, settings, monitor, read_batch))
+    languages = Counter(f.language.value for f in discovery.files)
+    stats["files_by_language"] = dict(languages)
+    with ExitStack() as stack:
+        native_files = [f for f in discovery.files if f.language in _NATIVE_LANGUAGES]
+        native = None
+        if native_files:
+            from packages.parsers.native import NativeProject
+
+            stage = Path(stack.enter_context(TemporaryDirectory(prefix="codegraph-native-"))).resolve()
+            native = NativeProject(root, stage, (
+                (f.path, source) for batch in batched(native_files, _SOURCE_BATCH_SIZE)
+                for f, source in read_batch(batch)
+            ))
+
+        def parse_batch(batch: tuple[DiscoveredFile, ...]) -> Iterator[tuple[DiscoveredFile, ParsedFile, str]]:
+            if native is None:
+                for f, source in read_batch(batch):
+                    yield f, _parse(f, source), source
+                return
+            ordinary = iter(read_batch(tuple(f for f in batch if f.language not in _NATIVE_LANGUAGES)))
+            for f in batch:
+                if f.language in _NATIVE_LANGUAGES:
+                    source = native.source(f.path)
+                    yield f, native.parse(source, f.path, f.language), source
+                else:
+                    _, source = next(ordinary)
+                    yield f, _parse(f, source), source
+
+        build_graph = _batched_lexical_graph if batch_size else _in_memory_graph
+        stats.update(build_graph(
+            session, set_stage, repo_id, rev_id, discovery.files, settings, monitor, parse_batch,
+            native.warnings if native else [],
+        ))
 
     set_stage(AnalysisStage.STATIC_ANALYSIS)
     from packages.static_analysis import analyze_revision
@@ -304,7 +340,10 @@ def _execute(
     graph = load_revision_graph(session, rev_id) if not batch_size else None
     analysis = analyze_revision(session, repo_id, rev_id, graph=graph, batch_files=batch_size)
     stats.update(analysis)
-    monitor.emit("completed", file_count, file_count, "files analyzed", f"{analysis['findings']} static findings.")
+    detail = f"{analysis['findings']} static findings."
+    if any(language != Language.JAVA for language in languages):
+        detail += " Java-specific rules are not run on other languages."
+    monitor.emit("completed", file_count, file_count, "files analyzed", detail)
 
     set_stage(AnalysisStage.INDEXING)
     if settings.embeddings_enabled:
@@ -344,7 +383,8 @@ def _in_memory_graph(
     files: list[DiscoveredFile],
     settings: Settings,
     monitor: ScanMonitor,
-    read_batch: Callable[[tuple[DiscoveredFile, ...]], Iterator[tuple[DiscoveredFile, str]]],
+    parse_batch: Callable[[tuple[DiscoveredFile, ...]], Iterator[tuple[DiscoveredFile, ParsedFile, str]]],
+    warnings: list[str],
 ) -> dict[str, object]:
     stats: dict[str, object] = {}
     file_count = len(files)
@@ -352,9 +392,9 @@ def _in_memory_graph(
     parsed: list[tuple[DiscoveredFile, ParsedFile, str]] = []
     monitor.emit("running", 0, file_count, "files parsed")
     for batch in batched(files, _SOURCE_BATCH_SIZE):
-        for f, source in read_batch(batch):
+        for f, result, source in parse_batch(batch):
             monitor.emit("running", len(parsed), file_count, "files parsed", file_path=f.path)
-            parsed.append((f, _parse(f, source), source))
+            parsed.append((f, result, source))
     stats["files_parsed"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.SUCCESS)
     stats["files_partial"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.PARTIAL)
     stats["files_failed"] = sum(1 for _, p, _ in parsed if p.parse_status is ParseStatus.FAILED)
@@ -371,36 +411,50 @@ def _in_memory_graph(
     )
 
     set_stage(AnalysisStage.RESOLVING)
-    resolver = JavaSemanticResolver(
-        mode=settings.java_resolver_mode,
-        jar_path=settings.java_resolver_jar,
-        timeout_seconds=settings.java_resolver_timeout_seconds,
-        max_files=settings.java_resolver_max_files,
-        max_source_bytes=settings.java_resolver_max_source_bytes,
-    )
-    resolution = resolver.resolve(
-        [p for _, p, _ in parsed],
-        sources={f.path: source for f, _, source in parsed},
-    )
+    java = [p for _, p, _ in parsed if p.language is Language.JAVA]
+    other = [p for _, p, _ in parsed if p.language is not Language.JAVA]
+    resolution = resolve_bindings(other) if other or not java else None
+    if java:
+        resolver = JavaSemanticResolver(
+            mode=settings.java_resolver_mode,
+            jar_path=settings.java_resolver_jar,
+            timeout_seconds=settings.java_resolver_timeout_seconds,
+            max_files=settings.java_resolver_max_files,
+            max_source_bytes=settings.java_resolver_max_source_bytes,
+        )
+        java_resolution = resolver.resolve(
+            java, sources={p.path: text for _, p, text in parsed if p.language is Language.JAVA},
+        )
+        if resolution is not None:
+            java_resolution.references.extend(resolution.references)
+            java_resolution.resolver_name = "multi-language"
+        resolution = java_resolution
+    assert resolution is not None
+    resolution.warnings.extend(warnings)
+    resolution.warnings.extend(_binding_warnings({p.language for p in other}))
     stats["resolution"] = resolution.status_counts()
     stats["resolver_name"] = resolution.resolver_name
     stats["resolver_version"] = resolution.resolver_version
     stats["resolver_warnings"] = resolution.warnings
     calls = sum(ref.reference_kind.value == "CALL" for _, p, _ in parsed for ref in p.references)
+    java_calls = calls if not other else sum(ref.reference_kind.value == "CALL" for p in java for ref in p.references)
     stats["resolver_coverage"] = {
-        "mode": settings.java_resolver_mode,
+        "mode": "mixed" if java and other else "static" if other else settings.java_resolver_mode,
         "call_sites": calls,
         "semantic_calls_reported": resolution.semantic_calls_reported,
         "semantic_calls_applied": resolution.semantic_calls_applied,
     }
-    coverage = (
-        f"Mode: {settings.java_resolver_mode}; "
-        f"semantic results for {resolution.semantic_calls_reported}/{calls} calls; "
-        f"semantic results applied to {resolution.semantic_calls_applied}/{calls} calls "
-        "(other calls retain lexical analysis)."
-    )
+    coverage = f"{calls} call sites analyzed."
+    if java:
+        unit = "Java calls" if other else "calls"
+        coverage += (
+            f" Java mode: {settings.java_resolver_mode}; semantic results for "
+            f"{resolution.semantic_calls_reported}/{java_calls} {unit}; applied to "
+            f"{resolution.semantic_calls_applied}/{java_calls} {unit} (other Java calls retain lexical analysis)."
+        )
     monitor.emit("completed", len(resolution.references), unit="references analyzed",
                  detail=" ".join([coverage, *resolution.warnings]))
+    del java, other
 
     set_stage(AnalysisStage.GRAPH)
     resolved_by_file: dict[str, list[ResolvedReference]] = {}
@@ -425,9 +479,17 @@ def _batched_lexical_graph(
     files: list[DiscoveredFile],
     settings: Settings,
     monitor: ScanMonitor,
-    read_batch: Callable[[tuple[DiscoveredFile, ...]], Iterator[tuple[DiscoveredFile, str]]],
+    parse_batch: Callable[[tuple[DiscoveredFile, ...]], Iterator[tuple[DiscoveredFile, ParsedFile, str]]],
+    warnings: list[str],
 ) -> dict[str, object]:
     resolver = JavaResolver()
+    bindings = BindingIndex()
+    languages = {f.language for f in files}
+    others = languages - {Language.JAVA}
+    warnings = [*warnings, *_binding_warnings(others)]
+    mixed = bool(others) and Language.JAVA in languages
+    resolver_name = "multi-language" if mixed else "static-bindings" if others else resolver.name
+    resolver_version = "1" if others and not mixed else resolver.version
     versions: dict[SymbolKey, uuid.UUID] = {}
     statuses: Counter[ParseStatus] = Counter()
     kinds: Counter[SymbolKind] = Counter()
@@ -443,10 +505,8 @@ def _batched_lexical_graph(
             allocated_keys: set[str] = set()
             processed = 0
             for batch in batched(files, settings.lexical_scan_batch_files):
-                parsed: list[tuple[DiscoveredFile, ParsedFile, str]] = []
                 monitor.emit("running", processed, total, "files parsed", file_path=batch[0].path)
-                for f, source in read_batch(batch):
-                    parsed.append((f, _parse(f, source), source))
+                parsed = list(parse_batch(batch))
                 rows = _persist_files(session, repo_id, rev_id, parsed)
                 batch_versions = _persist_symbols(session, repo_id, rev_id, parsed, rows, settings, allocated_keys)
                 versions.update((key, row.id) for key, row in batch_versions.items())
@@ -455,7 +515,10 @@ def _batched_lexical_graph(
                     statuses[p.parse_status] += 1
                     kinds.update(symbol.kind for symbol in p.symbols)
                     imports += len(p.imports)
-                    yield p
+                    if p.language is Language.JAVA:
+                        yield p
+                    else:
+                        bindings.add(p)
                 del parsed, rows, batch_versions
                 processed += len(batch)
                 monitor.emit("running", processed, total, "files parsed")
@@ -468,7 +531,7 @@ def _batched_lexical_graph(
 
         prepared = resolver.prepare(parse_batches())
         monitor.emit("completed", total, total, "files indexed",
-                     "Lexical only; repository-wide declarations linked. Calls are resolved during graph persistence.")
+                     "Repository-wide static declarations linked. Calls are resolved during graph persistence.")
         set_stage(AnalysisStage.GRAPH)
         spool.seek(0)
 
@@ -476,13 +539,14 @@ def _batched_lexical_graph(
             for line in spool:
                 file_id, payload = line.split("\t", 1)
                 parsed = ParsedFile.model_validate_json(payload)
-                refs = list(prepared.references(parsed))
+                references = prepared.references if parsed.language is Language.JAVA else bindings.references
+                refs = list(references(parsed))
                 resolution.update(ref.status.value for ref in refs)
                 yield parsed, uuid.UUID(file_id), refs
 
         stats = _persist_references_and_edges(
             session, rev_id, resolved_files(), versions, prepared.overrides(),
-            resolver.name, resolver.version, monitor, total,
+            resolver_name, resolver_version, monitor, total,
         )
     monitor.emit("completed", total, total, "files persisted",
                  f"{stats['references']} references; {stats['edges']} edges")
@@ -495,15 +559,25 @@ def _batched_lexical_graph(
         "symbols": len(versions),
         "imports": imports,
         "resolution": dict(resolution),
-        "resolver_name": resolver.name,
-        "resolver_version": resolver.version,
-        "resolver_warnings": [],
+        "resolver_name": resolver_name,
+        "resolver_version": resolver_version,
+        "resolver_warnings": warnings,
         "resolver_coverage": {
-            "mode": "lexical", "call_sites": stats["call_sites"],
+            "mode": "mixed" if mixed else "static" if others else "lexical",
+            "call_sites": stats["call_sites"],
             "semantic_calls_reported": 0, "semantic_calls_applied": 0,
         },
         "lexical_scan_batch_files": settings.lexical_scan_batch_files,
     }
+
+
+def _binding_warnings(languages: set[Language]) -> list[str]:
+    warnings = []
+    if Language.PYTHON in languages:
+        warnings.append("Python uses static bindings; dynamic dispatch and uncertain imports may be unresolved.")
+    if languages & {Language.JAVASCRIPT, Language.TYPESCRIPT}:
+        warnings.append("JavaScript/TypeScript resolution uses explicit relative ES module bindings.")
+    return warnings
 
 
 def _diff_against_previous(
@@ -609,21 +683,24 @@ def _persist_symbols(
 ) -> dict[SymbolKey, SymbolVersionRow]:
     if allocated_keys is None:
         allocated_keys = set()
-    wanted: dict[str, SymbolKind] = {}
+    wanted: dict[Language, dict[str, SymbolKind]] = {}
     key_to_stable: dict[SymbolKey, str] = {}
     for f, p, _ in parsed:
+        language_symbols = wanted.setdefault(p.language, {})
         for sym in p.symbols:
             stable = f"{p.language.value}:{sym.kind.value}:{sym.qualified_name}"
             n = 2
             while stable in allocated_keys:  # duplicate FQN within one revision (e.g. erased overloads)
                 stable = f"{p.language.value}:{sym.kind.value}:{sym.qualified_name}#{n}"
                 n += 1
-            wanted[stable] = sym.kind
             allocated_keys.add(stable)
+            language_symbols[stable] = sym.kind
             key_to_stable[(f.path, sym.local_id)] = stable
 
-    language = next((p.language.value for _, p, _ in parsed), Language.JAVA.value)
-    symbols = SymbolStore(session).get_or_create_symbols(repo_id, language, wanted)
+    store = SymbolStore(session)
+    symbols = {}
+    for language, language_symbols in wanted.items():
+        symbols.update(store.get_or_create_symbols(repo_id, language.value, language_symbols))
 
     versions: dict[SymbolKey, SymbolVersionRow] = {}
     for f, p, source in parsed:

@@ -34,6 +34,7 @@ from packages.llm.schemas.responses import (
     RESPONSE_SCHEMA_VERSION,
     Confidence,
     ExplanationOutput,
+    InvestigationOutput,
     ReviewOutput,
     json_schema_for,
 )
@@ -308,7 +309,7 @@ class QueryService:
             max_output_tokens=self.settings.llm_max_output_tokens,
             metadata={"answer_id": str(answer_id)},
         )
-        if self.settings.llm_log_prompts:
+        if self.settings.llm_log_prompts and task is not TaskType.INVESTIGATION:
             logger.debug("llm.prompt", extra={"answer_id": str(answer_id), "user_prompt": request.user_prompt[:4000]})
         try:
             with _Timed(timings, "provider"):
@@ -317,6 +318,10 @@ class QueryService:
                 parsed = parse_output(result.output, output_model)
                 if isinstance(parsed, ReviewOutput):
                     output, report = validate_review(parsed, packet)
+                elif isinstance(parsed, InvestigationOutput):
+                    from packages.llm.orchestration.investigation import validate_investigation
+
+                    output, report = validate_investigation(parsed, packet)
                 else:
                     output, report = validate_explanation(parsed, packet, task)  # type: ignore[arg-type]
         except LLMError as exc:
@@ -399,7 +404,12 @@ class QueryService:
                     evidence_items=len(answer.packet.evidence),
                     tool_calls=ctx.calls_made,
                     retries=answer.model_metadata.retries,
-                    validation={"valid": answer.validation.valid, "warnings": answer.validation.warnings[:20]},
+                    validation={
+                        "valid": answer.validation.valid,
+                        "warnings": (
+                            [] if answer.task_type is TaskType.INVESTIGATION else answer.validation.warnings[:20]
+                        ),
+                    },
                     stage_timings_ms=answer.model_metadata.stage_timings_ms,
                 )
             )

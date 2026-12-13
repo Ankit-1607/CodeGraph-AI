@@ -6,6 +6,8 @@ from enum import StrEnum
 class Language(StrEnum):
     JAVA = "JAVA"
     PYTHON = "PYTHON"
+    C = "C"
+    CPP = "CPP"
     JAVASCRIPT = "JAVASCRIPT"
     TYPESCRIPT = "TYPESCRIPT"
     UNKNOWN = "UNKNOWN"

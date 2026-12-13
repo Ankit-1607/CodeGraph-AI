@@ -4,11 +4,22 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CodeGraph AI | Repository explorer</title>
-  <link rel="stylesheet" href="/explorer-assets/styles.css?v=8">
-  <script type="module" src="/explorer-assets/explorer.js?v=7"></script>
+  <script src="/explorer-assets/theme.js"></script>
+  <link rel="stylesheet" href="/explorer-assets/styles.css?v=9">
+  <script type="module" src="/explorer-assets/explorer.js?v=12"></script>
 </head>
 <body>
-  <header><h1>CodeGraph AI</h1><p>Java repository explorer</p></header>
+  <header>
+    <div><h1>CodeGraph AI</h1><p>Source code repository explorer</p></div>
+    <div class="controls">
+      <label for="theme">Theme</label>
+      <select id="theme">
+        <option value="system">System</option>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </select>
+    </div>
+  </header>
   <main>
     <section class="surface" aria-labelledby="repository-title">
       <h2 id="repository-title">Repository</h2>
@@ -27,24 +38,24 @@
       </div>
       <p id="index-action-status" role="status"></p>
       <div id="setup" hidden>
-        <p>Scan a Java checkout from this project's terminal, then refresh here. For a quick start:</p>
+        <p>Scan a local source checkout from this project's terminal, then refresh here. For a quick start:</p>
         <pre>uv run python -m scripts.scan_local_repo ./tests/fixtures/fixture-java-project</pre>
       </div>
     </section>
 
     <section class="surface" aria-labelledby="index-title">
       <details id="index-panel">
-        <summary id="index-title">Index a local Java checkout</summary>
+        <summary id="index-title">Index a local checkout</summary>
         <form id="index-form">
           <fieldset id="index-controls">
             <div id="checkout-path">
               <label for="checkout">Path on the CodeGraph AI server</label>
-              <input id="checkout" required maxlength="2048" placeholder="C:\repos\my-java-project">
+              <input id="checkout" required maxlength="2048" placeholder="C:\repos\my-project">
             </div>
             <div id="refresh-paths" hidden>
               <p id="refresh-target"></p>
               <p>Only selected paths are read from disk. Other files keep their indexed contents. Dependencies are rebuilt across the full snapshot.</p>
-              <label for="refresh-files">Java file paths relative to the checkout (one per line)</label>
+              <label for="refresh-files">Source file paths relative to the checkout (one per line)</label>
               <textarea id="refresh-files" rows="3" spellcheck="false"></textarea>
               <button id="use-symbol-file" type="button" hidden>Use open symbol’s file</button>
               <label for="refresh-folders">Other folder paths (optional, one per line)</label>
@@ -74,7 +85,7 @@
           <fieldset id="search-controls" disabled>
             <label for="mode">Search by</label>
             <select id="mode">
-              <option value="name">Class or method name</option>
+              <option value="name">Symbol name</option>
               <option value="phrase">Feature description</option>
             </select>
             <label for="query">Search query</label>
@@ -155,6 +166,60 @@
         </div>
       </section>
     </div>
+    <section class="surface" aria-labelledby="investigation-title" id="investigation" hidden>
+      <h2 id="investigation-title">Investigate a bug or feature</h2>
+      <p>Use the active snapshot to find relevant code and review a proposed change. Nothing is applied without approval.
+        An open symbol is used as context for the investigation.</p>
+      <form id="investigation-form">
+        <label for="investigation-kind">Report type</label>
+        <select id="investigation-kind">
+          <option value="bug">Bug report</option>
+          <option value="feature">Feature request</option>
+        </select>
+        <label for="investigation-expected">Expected behavior or acceptance criteria</label>
+        <textarea id="investigation-expected" maxlength="2000" rows="3"></textarea>
+        <label for="investigation-actual">Actual behavior or current limitation</label>
+        <textarea id="investigation-actual" maxlength="2000" rows="3"></textarea>
+        <label for="investigation-repro">Reproduction steps, failing test, stack trace, or constraints</label>
+        <textarea id="investigation-repro" maxlength="2000" rows="3"></textarea>
+        <label for="investigation-search">Symbol name or keywords to search (optional)</label>
+        <input id="investigation-search" maxlength="256">
+        <label for="investigation-pdf">Import text from a PDF (optional, up to 2 MiB)</label>
+        <input id="investigation-pdf" type="file" accept="application/pdf,.pdf">
+        <p id="investigation-pdf-status" role="status"></p>
+        <label for="investigation-text">PDF text preview (editable)</label>
+        <textarea id="investigation-text" maxlength="6000" rows="4"></textarea>
+        <label><input id="investigation-share" type="checkbox" required>
+          Send this report, including the preview text, to the configured reasoning provider.
+          Indexed source may also be sent if the server allows it.</label>
+        <button id="investigation-submit" type="submit">Investigate</button>
+      </form>
+      <p id="investigation-status" role="status"></p>
+      <div id="investigation-result"></div>
+      <section id="investigation-review" aria-labelledby="investigation-review-title" hidden>
+        <h3 id="investigation-review-title">Review the proposed diff</h3>
+        <p>Changes are applied only after confirmation. Git checks whether the diff applies; it does not verify correctness.</p>
+        <div id="investigation-diff-preview"></div>
+        <details id="investigation-edit-diff" class="diff-editor">
+          <summary>Edit unified diff</summary>
+          <label class="visually-hidden" for="investigation-draft">Editable unified diff</label>
+          <textarea id="investigation-draft" rows="12" wrap="off" maxlength="40000" spellcheck="false"></textarea>
+        </details>
+        <div class="controls diff-actions">
+          <button id="investigation-download" type="button">Download .diff</button>
+          <button id="investigation-restore" type="button" hidden>Restore previous draft</button>
+          <button id="investigation-apply" type="button">Apply reviewed diff to checkout</button>
+        </div>
+        <form id="investigation-followup-form">
+          <label for="investigation-followup">What should the AI change?</label>
+          <textarea id="investigation-followup" maxlength="2000" rows="3" required></textarea>
+          <label><input id="investigation-followup-share" type="checkbox" required>
+            Send the original report, current diff (including my edits), and follow-up to the reasoning provider.</label>
+          <button id="investigation-revise" type="submit">Revise diff</button>
+        </form>
+        <p id="investigation-review-status" role="status"></p>
+      </section>
+    </section>
   </main>
 </body>
 </html>

@@ -82,7 +82,9 @@ export function renderCallGraph(container, model, target, incoming, openSymbol, 
     const focused = symbol.symbol_id === target.symbol_id;
     const signatureStart = symbol.qualified_name.indexOf("(");
     const nameEnd = signatureStart === -1 ? symbol.qualified_name.length : signatureStart;
-    const label = symbol.qualified_name.slice(symbol.qualified_name.lastIndexOf(".", nameEnd - 1) + 1);
+    const scope = symbol.qualified_name.lastIndexOf("::", nameEnd - 1);
+    const labelStart = scope === -1 ? symbol.qualified_name.lastIndexOf(".", nameEnd - 1) + 1 : scope + 2;
+    const label = symbol.qualified_name.slice(labelStart);
     const link = action(`${symbol.qualified_name}${focused ? " (focus)" : ""}`, () => openSymbol(symbol.symbol_id));
     link.setAttribute("class", focused ? "call-node call-focus" : "call-node");
     link.append(svg("title", {}, symbol.qualified_name),

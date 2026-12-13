@@ -1,5 +1,6 @@
-import { callNeighborhood, renderCallGraph } from "./dependency-graph.js?v=1";
-import { setupAsk } from "./ask.js?v=1";
+import { callNeighborhood, renderCallGraph } from "./dependency-graph.js?v=2";
+import { setupAsk } from "./ask.js?v=3";
+import { setupInvestigation } from "./investigation.js?v=3";
 
 const byId = (id) => document.getElementById(id);
 const say = (id, text) => {
@@ -25,7 +26,14 @@ const starterQueries = ["process an order payment", "load a customer record", "g
 const resetAsk = setupAsk({
   scope: () => state.revision && state.symbol && !byId("details").hidden
     ? { path: repoPath(), revision: state.revision, symbol: state.symbol } : null,
-  openEvidence: async (item) => {
+  openEvidence,
+});
+const resetInvestigation = setupInvestigation({
+  scope: () => state.revision ? { path: repoPath(), revision: state.revision, symbol: state.symbol } : null,
+  openEvidence,
+});
+
+async function openEvidence(item) {
     const id = item.symbol_version_id;
     const revision = state.revision;
     const isCall = item.data?.relationship === "CALLS";
@@ -40,8 +48,7 @@ const resetAsk = setupAsk({
         }],
       });
     }
-  },
-});
+}
 
 async function api(path, signal, body, showError = false, method = body ? "POST" : "GET") {
   const response = await fetch(path, {
@@ -118,6 +125,7 @@ function clearExplorer() {
   viewRequest?.abort();
   closeCallSites();
   resetAsk();
+  resetInvestigation();
   state.search = null;
   state.symbol = null;
   state.symbolFile = null;
@@ -229,6 +237,7 @@ async function selectRepository(repository) {
         run.status === "FAILED" && run.started_at && run.completed_at
           ? `Elapsed before failure: ${duration((timestamp(run.completed_at) - timestamp(run.started_at)) / 1000)}` : null,
         limited ? `File limit reached: ${limited} paths were skipped after the limit. Select a smaller scope or review MAX_REPOSITORY_FILES.` : null,
+        ...(run.stats?.resolver_warnings ?? []),
       ].filter(Boolean).join(" · "));
       if (running) refreshTimer = setTimeout(() => selectRepository(repository), 2000);
     } else {
@@ -267,7 +276,7 @@ function setIndexMode(mode) {
   byId("refresh-files").value = "";
   byId("refresh-folders").value = "";
   say("refresh-target", refreshing ? `Updating: ${state.repo.name}` : "");
-  say("index-title", refreshing ? "Update an existing index" : "Index a local Java checkout");
+  say("index-title", refreshing ? "Update an existing index" : "Index a local checkout");
   say("index-status", "");
   renderSelectedFolders();
 }
@@ -402,7 +411,7 @@ byId("index-form").addEventListener("submit", async (event) => {
   const folders = [...new Set([...selectedFolders, ...(refreshing ? pathLines("refresh-folders") : [])])];
   const files = refreshing ? [...new Set(pathLines("refresh-files"))] : [];
   if (refreshing && !folders.length && !files.length) {
-    say("index-status", "Enter a Java file path or select one or more folders.");
+    say("index-status", "Enter a source file path or select one or more folders.");
     return;
   }
   byId("index-controls").disabled = true;
@@ -524,7 +533,7 @@ async function find(append = false) {
           query, revision_id: state.revision, limit: pageSize, expand_graph: false,
         })
       : await api(scoped(`${url}/symbols`, {
-          q: query, limit: pageSize, offset, kind: ["CLASS", "INTERFACE", "ENUM", "METHOD", "CONSTRUCTOR"],
+          q: query, limit: pageSize, offset, kind: ["CLASS", "INTERFACE", "ENUM", "METHOD", "CONSTRUCTOR", "FUNCTION"],
         }), request.signal);
     if (request.signal.aborted) return;
     const items = mode === "phrase" ? result.hits : result.items;

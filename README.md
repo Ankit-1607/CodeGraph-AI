@@ -22,8 +22,8 @@ Repository → Tree-sitter → CCIM → PostgreSQL → Dependency graph → Retr
 | Area | What works today |
 |---|---|
 | Ingestion | Local repositories (CLI / dev API), remote `https` Git clones (validated URL, shallow, no hooks), ignore rules, size/count limits, symlink and path-traversal protection |
-| Parsing | Java via Tree-sitter: packages, imports, classes/interfaces/enums/records, methods, constructors, fields, call sites, inheritance, partial parses with diagnostics |
-| Resolution | Composite Java resolver: JavaParser Symbol Solver worker (optional, versioned JSON) plus lexical/import fallback; explicit `RESOLVED` / `AMBIGUOUS` / `UNRESOLVED` / `EXTERNAL`, overloads and source provenance |
+| Parsing | Java, Python, C, C++, JavaScript/JSX, and TypeScript/TSX, including mixed repositories; symbols, source locations, use sites, and parse diagnostics |
+| Resolution | JavaParser worker with lexical fallback for Java; Python AST bindings, libclang for C/C++, and explicit relative ES module bindings for JavaScript/TypeScript. Uncertain targets are not added as graph edges. |
 | Storage | PostgreSQL (pgvector image) via SQLAlchemy 2 + Alembic; revision-scoped files, symbols, symbol versions, references, edges, findings, chunks, embeddings, Git history, LLM telemetry |
 | Graph | Callers/callees, direct/transitive dependencies and dependents, shortest dependency path, bounded impact analysis, fan-in/out, PageRank, betweenness, Ca/Ce/instability, cycles (type and package level) |
 | Retrieval | Lexical + vector search fused with Reciprocal Rank Fusion, graph expansion, structure-aware chunks, deterministic local embeddings (or OpenAI) |
@@ -54,7 +54,7 @@ mvn -f packages/resolvers/java/worker/pom.xml -DskipTests package
 # Default JAVA_RESOLVER_MODE=auto uses the worker when the jar exists; otherwise lexical fallback.
 # JAVA_RESOLVER_MAX_FILES / JAVA_RESOLVER_MAX_SOURCE_BYTES bound worker staging; strict mode errors, auto falls back.
 
-# Index a local Java repository and print the scan summary
+# Index a local repository and print the scan summary
 uv run python scripts/scan_local_repo.py ./path/to/java-project
 
 # Run the API
@@ -84,7 +84,7 @@ $env:EMBEDDING_PROVIDER = "hashing"
 uv run uvicorn apps.api.main:app --host 127.0.0.1 --port 8000
 ```
 
-Leave `API_KEYS` unset and open <http://127.0.0.1:8000/>. Expand **Index a local Java checkout**
+Leave `API_KEYS` unset and open <http://127.0.0.1:8000/>. Expand **Index a local checkout**
 and enter its path on the machine running CodeGraph AI. To try the fixture, get its path with
 `(Resolve-Path .\tests\fixtures\fixture-java-project).Path`. Click **Index entire checkout**, or
 use **Browse folders** and check one or more repository-relative folders (for example,
@@ -101,7 +101,7 @@ Celery worker will show the persisted scan status instead. A previous successful
 remains usable while a rescan runs or if it fails.
 
 To pick up local edits, select an existing local index and click **Update selected files or
-folders**. Enter checkout-relative Java paths, use the open symbol's file, or select folders
+folders**. Enter checkout-relative source paths, use the open symbol's file, or select folders
 in the picker. A scoped index only accepts paths inside its original scope. To remove a
 deleted file or folder from the index, enter its former path. Unselected files keep their
 stored contents, even if they have changed on disk. CodeGraph AI reparses the combined
@@ -138,6 +138,30 @@ filesystem paths.
 The browser explorer is for local loopback use with `API_KEYS` unset and does not bypass
 existing API authentication. Do not expose this configuration on a shared network; shared
 deployments need repository-scoped authorization.
+
+### Dependency coverage by language
+
+Index a mixed checkout the same way as Java. Search, source, call sites, dependency
+graphs, impact, and selected-file refresh use the same snapshot for all languages.
+The completed scan reports resolver coverage and limitations.
+
+- **Python:** Direct calls, explicit imports and aliases, and class bases in
+  repository-root or `src` layouts. Dynamic dispatch, star imports, and runtime
+  `sys.path` changes are not inferred.
+- **C and C++:** Place an existing `compile_commands.json` in the checkout root or
+  its `build` folder for configured resolution, including C++ overload selection.
+  CodeGraph does not execute compile commands. It accepts language standards,
+  macro flags, and checkout-relative include paths from supported commands. Clang
+  reads only indexed sources, not system headers or unindexed generated headers.
+  Without usable settings, CodeGraph still indexes symbols and source, and links
+  only confirmed local static calls and indexed includes. Bare `.h` files are
+  indexed as C; use `.hpp`, `.hh`, or `.hxx` for C++ headers.
+- **JavaScript and TypeScript:** Direct calls and explicit relative ES module
+  bindings. CommonJS, package/path aliases, dynamic imports, re-exports, and
+  runtime dispatch are not resolved.
+
+Java-specific static rules remain Java-only. Shared metadata-based checks and
+parse diagnostics are still available where applicable.
 
 ### Ask the first question
 
@@ -215,7 +239,7 @@ prompts remotely; the same source policy applies.
    reload, reload the window.
 2. Open a trusted workspace and run **CodeGraph AI: Open with Copilot** from the
    Command Palette. The extension uses an open CodeGraph checkout or asks for the
-   CodeGraph installation folder (not the Java repository you want to index).
+   CodeGraph installation folder (not the repository you want to index).
    If the installation has no `.venv`, pick an existing interpreter with CodeGraph
    dependencies in the file dialog. Approve access and choose a model.
 3. The extension starts the local bridge and API, then opens the correct browser
@@ -261,6 +285,56 @@ curl "localhost:8000/api/v1/repositories/$REPO/symbols/<symbol_id>/dependencies"
 curl -X POST "localhost:8000/api/v1/repositories/$REPO/symbols/<symbol_id>/explanations/dependencies" \
      -H 'content-type: application/json' -d '{"include_evidence_packet": true}'
 ```
+
+### Investigate a bug or feature and review a diff
+
+After selecting a repository with a completed snapshot, open **Investigate a bug
+or feature**. Choose **Bug report** or **Feature request**. Enter expected and
+actual behavior, reproduction steps or a failing test; for a feature, describe
+acceptance criteria and constraints. Open a relevant symbol or enter a class,
+method, or search phrase to narrow the investigation.
+
+You can import a text-based PDF (up to 2 MiB; first 10 pages and 6,000 characters).
+Extraction happens on the CodeGraph server, not at the model provider. Review
+and redact the editable preview before consenting to send the report to the
+configured provider. Scanned/image-only and encrypted PDFs are not supported;
+paste the relevant text instead. Jira import is not included.
+
+The result distinguishes indexed evidence from model hypotheses, and lists
+suggested checks or missing information. A proposed unified diff is restricted
+to exact original lines in existing indexed source files. It requires
+`sourcePolicy="SOURCE_ALLOWED"`; with a hosted provider that shares bounded
+indexed source snippets. With `METADATA_ONLY`, you can still investigate but
+cannot obtain a diff. The offline `fake` provider exercises the evidence UI;
+it does not generate genuine fixes or feature implementations.
+
+Generating a proposal doesn't edit, commit, execute, or benchmark anything.
+Confirm the proposal against your current checkout, run the suggested tests
+manually, and measure performance before making optimization claims.
+
+Review changes file by file. Expand or collapse each file to see its hunks,
+old and new line numbers, and additions and deletions. Open **Edit unified diff**
+to make changes; the preview updates as you type. **Download .diff** saves
+exactly the current draft. The preview does not validate whether a patch can
+be applied. To ask the AI for a revision, enter a follow-up and approve sending
+the original report and current draft, including your edits. The new proposal is still anchored to
+the same indexed snapshot. You can restore the previous draft after a successful
+revision. Download drafts you want to keep before switching repositories or
+reloading the page.
+
+The header's **Theme** picker offers **System** (the default), **Light**, and
+**Dark**. Your choice is remembered in the same browser and app origin.
+
+To enable **Apply reviewed diff to checkout**, run the API on loopback in
+development with `ALLOW_LOCAL_REPOSITORY_PATHS=true` and `ALLOW_LOCAL_PATCH_APPLY=true`.
+Review the exact draft and confirm before CodeGraph writes to the indexed Git
+checkout. Only existing tracked supported source files from the active snapshot are eligible.
+CodeGraph refuses staged, dirty or stale target files and requires the diff to
+pass Git's check first. Don't edit or switch the checkout during application.
+Changes are left unstaged and uncommitted. No tests or benchmarks run, and the
+index is unchanged until you refresh it. Keep this setting off for shared servers.
+
+Focused checks: `uv run pytest tests/api/test_explorer.py tests/integration/test_llm_dependency_explanation.py`.
 
 ### Verify a scan without an LLM (PowerShell)
 
@@ -407,8 +481,11 @@ on_progress=callback)`; the publishing completion event is sent after the transa
 
 `LEXICAL_SCAN_BATCH_FILES` is opt-in (`0` uses the original path; set `1` to `500` to enable
 batching). It requires `JAVA_RESOLVER_MODE=lexical`; `auto` and `javaparser` are not silently
-downgraded. The scanner parses and persists each file batch, spools parsed records to a
-temporary file, and resolves references against one repository-wide declaration index.
+downgraded. Mixed repositories use the same batching: Java uses its lexical resolver,
+while the other languages keep their own resolution rules. The scanner parses and persists
+each batch, spools parsed records to disk, and resolves references against repository-wide
+declarations. For C/C++, it stages indexed source on disk before parsing so includes use
+the same snapshot.
 With PostgreSQL and psycopg, symbol and graph batches use transactional `COPY`.
 Explorer refreshes read retained source from the previous revision in batches too.
 They still re-resolve the combined snapshot, including callers outside the selected paths.
@@ -434,7 +511,7 @@ calls, findings, and chunk contents.
 apps/api/             FastAPI app, routes (thin), schemas, middleware
 apps/worker/          Celery app (optional executor; same scan code as the API background task)
 packages/core/        CCIM domain models, enums, exceptions, config, logging — no framework deps
-packages/parsers/     Tree-sitter Java parser (syntax facts only)
+packages/parsers/     Language adapters for Tree-sitter, Python AST, and libclang
 packages/resolvers/   Cross-file resolution with explicit resolution status
 packages/ingestion/   File discovery, Git metadata, remote clone, scan pipeline, scan service
 packages/storage/     SQLAlchemy models and data-access stores

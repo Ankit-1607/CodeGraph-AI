@@ -19,7 +19,8 @@ from packages.storage.models.core import EdgeRow, SymbolVersionRow
 from packages.storage.repositories.core import FileStore
 
 CHUNKER_VERSION = "1"
-CHUNK_KINDS = {SymbolKind.METHOD, SymbolKind.CONSTRUCTOR, SymbolKind.CLASS, SymbolKind.INTERFACE, SymbolKind.ENUM}
+CHUNK_KINDS = {SymbolKind.FUNCTION, SymbolKind.METHOD, SymbolKind.CONSTRUCTOR,
+               SymbolKind.CLASS, SymbolKind.INTERFACE, SymbolKind.ENUM}
 _MAX_SOURCE_CHARS = 6000
 _DEPENDENCIES = frozenset({EdgeType.CALLS, EdgeType.USES})
 _SYMBOL_LOOKUP_BATCH = 500
@@ -146,7 +147,8 @@ def _build_chunks(
             continue
         parent = by_id.get(v.parent_symbol_version_id) if v.parent_symbol_version_id else None
         source = (
-            v.source_text if kind in {SymbolKind.METHOD, SymbolKind.CONSTRUCTOR} else _type_outline(v, members[v.id])
+            v.source_text if kind in {SymbolKind.FUNCTION, SymbolKind.METHOD, SymbolKind.CONSTRUCTOR}
+            else _type_outline(v, members[v.id])
         )
         path, package = location(v)
         text = build_chunk_text(

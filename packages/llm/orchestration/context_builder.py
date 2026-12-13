@@ -8,6 +8,7 @@ from typing import Any
 
 from packages.core.config import Settings, SourcePolicy
 from packages.core.enums import ResolutionStatus
+from packages.ingestion.filters import detect_language
 from packages.llm.interfaces import TaskType
 from packages.llm.schemas.evidence import (
     ContextBudget,
@@ -148,7 +149,7 @@ class EvidenceBuilder:
             data={
                 "content": "[REDACTED BY POLICY]" if redacted else "\n".join(lines),
                 "truncated": truncated,
-                "language": "JAVA",
+                "language": detect_language(ref.file_path).value,
             },
         )
 
@@ -333,7 +334,7 @@ class ContextBuilder:
             except Exception:  # noqa: BLE001
                 continue
             b.add_symbol(dep, role="dependency")
-            if dep.kind in {"METHOD", "CONSTRUCTOR"}:
+            if dep.kind in {"FUNCTION", "METHOD", "CONSTRUCTOR"}:
                 self._add_source_for(b, dep, max_lines=40)
 
         if depth > 1:
@@ -372,7 +373,7 @@ class ContextBuilder:
                 dep = self._resolve(rel.target_symbol_version_id)
             except Exception:  # noqa: BLE001
                 continue
-            if dep.kind in {"METHOD", "CONSTRUCTOR"}:
+            if dep.kind in {"FUNCTION", "METHOD", "CONSTRUCTOR"}:
                 self._add_source_for(b, dep, max_lines=30)
         callers = self._tool("get_callers", SymbolRequest(symbol_id=target.symbol_version_id))
         for rel in callers.relationships[:8]:
@@ -463,7 +464,8 @@ class ContextBuilder:
                 },
             )
         b.limitation(
-            "Only Java sources were analyzed; relationships through reflection, DI frameworks, or external libraries are not represented."
+            "Only indexed source is represented; runtime dispatch, reflection, framework wiring, and external "
+            "libraries may not be represented."
         )
         return self._finish(b, TaskType.ARCHITECTURE_EXPLANATION, None, question=question)
 

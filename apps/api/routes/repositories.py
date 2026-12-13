@@ -169,7 +169,7 @@ def request_scan(
     if body is not None and not (body.files or body.folders):
         # Preserve clients that send an empty JSON object for an ordinary full scan.
         if body.model_fields_set:
-            raise IngestionError("select at least one Java file or folder to refresh")
+            raise IngestionError("select at least one source file or folder to refresh")
         body = None
     run = queue_scan(
         session, repository_id, selection=body.model_dump() if body is not None else None, settings=settings,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import PurePosixPath
 
 from packages.core.enums import Language
@@ -39,18 +40,42 @@ DEFAULT_IGNORED_DIRS: frozenset[str] = frozenset(
 _EXTENSION_LANGUAGES: dict[str, Language] = {
     ".java": Language.JAVA,
     ".py": Language.PYTHON,
+    ".c": Language.C,
+    ".h": Language.C,
+    ".cc": Language.CPP,
+    ".cpp": Language.CPP,
+    ".cxx": Language.CPP,
+    ".hh": Language.CPP,
+    ".hpp": Language.CPP,
+    ".hxx": Language.CPP,
     ".js": Language.JAVASCRIPT,
     ".jsx": Language.JAVASCRIPT,
     ".mjs": Language.JAVASCRIPT,
+    ".cjs": Language.JAVASCRIPT,
     ".ts": Language.TYPESCRIPT,
     ".tsx": Language.TYPESCRIPT,
+    ".mts": Language.TYPESCRIPT,
+    ".cts": Language.TYPESCRIPT,
 }
 
-SUPPORTED_LANGUAGES: frozenset[Language] = frozenset({Language.JAVA})
+SUPPORTED_LANGUAGES: frozenset[Language] = frozenset(_EXTENSION_LANGUAGES.values())
 
 
 def detect_language(path: str) -> Language:
-    return _EXTENSION_LANGUAGES.get(PurePosixPath(path).suffix.lower(), Language.UNKNOWN)
+    suffix = PurePosixPath(path).suffix
+    return Language.CPP if suffix == ".C" else _EXTENSION_LANGUAGES.get(suffix.lower(), Language.UNKNOWN)
+
+
+def is_supported_source(path: str) -> bool:
+    return detect_language(path) in SUPPORTED_LANGUAGES
+
+
+def is_patch_source(path: str) -> bool:
+    return (
+        is_supported_source(path)
+        and re.fullmatch(r"[\w./-]+", path, re.ASCII) is not None
+        and all(part and not part.endswith(".") for part in path.split("/"))
+    )
 
 
 def is_ignored_dir(name: str, extra_ignored: frozenset[str] = frozenset()) -> bool:
