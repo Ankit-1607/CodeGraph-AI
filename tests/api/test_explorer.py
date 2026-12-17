@@ -18,24 +18,39 @@ BASE = "/api/v1/repositories"
 PACKAGES = "src/main/java/com/example"
 
 
+@pytest.mark.parametrize(
+    ("filename", "declaration"),
+    [
+        ("Example.java", "class Example {\n    int value = 1;\n}\n"),
+        ("example.py", "def example():\n    value = 1\n    return value\n"),
+        ("example.c", "int example(void) {\n    int value = 1;\n    return value;\n}\n"),
+        ("example.cpp", "int example() {\n    auto value = 1;\n    return value;\n}\n"),
+        ("example.js", "export function example() {\n    const value = 1;\n    return value;\n}\n"),
+        ("example.ts", "export function example(): number {\n    const value = 1;\n    return value;\n}\n"),
+    ],
+)
 def test_apply_reviewed_diff_requires_approval_and_preserves_index(
     client: TestClient, session_factory, test_settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    filename: str, declaration: str,
 ) -> None:
-    source = tmp_path / "Example.java"
-    original = b"class Example {\n    int value = 1;\n}\n"
+    source = tmp_path / filename
+    original = declaration.encode()
     source.write_bytes(original)
 
     def git(*args: str) -> str:
         return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True).stdout
 
     git("init")
-    git("add", "Example.java")
+    git("add", filename)
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Fixture")
     head = git("rev-parse", "HEAD")
     scan = scan_local_repository(tmp_path, session_factory=session_factory, settings=test_settings)
     assert scan.status == "SUCCEEDED", scan.error
     url = f"{BASE}/{scan.repository_id}/patches/apply"
-    diff = "--- a/Example.java\n+++ b/Example.java\n@@ -1,3 +1,3 @@\n class Example {\n-    int value = 1;\n+    int value = 7;\n }\n"
+    lines = declaration.splitlines(keepends=True)
+    diff = f"--- a/{filename}\n+++ b/{filename}\n@@ -1,{len(lines)} +1,{len(lines)} @@\n"
+    diff += " " + lines[0] + "-" + lines[1] + "+" + lines[1].replace("value = 1", "value = 7")
+    diff += "".join(" " + line for line in lines[2:])
     body = {"revision_id": str(scan.revision_id), "diff": diff, "approved": True}
     with TestClient(client.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)) as local:
         headers = {"Origin": "http://127.0.0.1:8000"}
@@ -46,7 +61,7 @@ def test_apply_reviewed_diff_requires_approval_and_preserves_index(
         get_settings.cache_clear()
         assert local.post(url, json=body).status_code == 403
         assert local.post(url, json={**body, "approved": False}, headers=headers).status_code == 422
-        bad = local.post(url, json={**body, "diff": diff.replace("Example.java", "../Example.java")}, headers=headers)
+        bad = local.post(url, json={**body, "diff": diff.replace(filename, f"../{filename}")}, headers=headers)
         assert bad.status_code == 400
         source.write_bytes(original + b"// local edit\n")
         dirty = local.post(url, json=body, headers=headers)
@@ -54,7 +69,7 @@ def test_apply_reviewed_diff_requires_approval_and_preserves_index(
         source.write_bytes(original)
         applied = local.post(url, json=body, headers=headers)
         assert applied.status_code == 200, applied.text
-        assert applied.json() == {"changed_files": ["Example.java"]}
+        assert applied.json() == {"changed_files": [filename]}
         assert source.read_bytes().replace(b"\r\n", b"\n") == original.replace(b"value = 1", b"value = 7")
         assert git("rev-parse", "HEAD") == head
         assert git("diff", "--cached", "--name-only") == ""

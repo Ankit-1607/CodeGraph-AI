@@ -4,13 +4,19 @@ import pytest
 from sqlalchemy import select
 
 from packages.core.config import get_settings
+from packages.ingestion.filters import detect_language
 from packages.ingestion.pipeline import scan_local_repository
 from packages.storage.models.core import SymbolRow
 
 
-@pytest.mark.parametrize("batch_size", [0, 2])
-def test_mixed_checkout_publishes_queryable_dependencies(
-    client, tmp_path, session_factory, test_settings, monkeypatch, batch_size,
+@pytest.mark.parametrize(
+    ("language", "batch_size"),
+    [(language, 0) for language in ("JAVA", "PYTHON", "C", "CPP", "JAVASCRIPT", "TYPESCRIPT")]
+    + [(None, 0), (None, 2)],
+    ids=["java", "python", "c", "cpp", "javascript", "typescript", "mixed", "mixed-batched"],
+)
+def test_small_checkout_publishes_queryable_dependencies(
+    client, tmp_path, session_factory, test_settings, monkeypatch, language, batch_size,
 ):
     sources = {
         "JavaExample.java": "class JavaExample { void entry() { target(); } void target() {} }",
@@ -39,6 +45,8 @@ def test_mixed_checkout_publishes_queryable_dependencies(
             "export function js_entry() { const value = work(); return value; }\n"
         ),
     }
+    if language:
+        sources = {path: content for path, content in sources.items() if detect_language(path).value == language}
     for name, content in sources.items():
         file = tmp_path / name
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -49,15 +57,18 @@ def test_mixed_checkout_publishes_queryable_dependencies(
             "arguments": ["clang", "-I", "include", "-DENABLE_WORK", "-c", name],
         }
         for name in ("native.c", "app.c", "overload.cpp", "app.cpp")
+        if name in sources
     ]
-    (tmp_path / "compile_commands.json").write_text(json.dumps(commands), encoding="utf-8")
+    if commands:
+        (tmp_path / "compile_commands.json").write_text(json.dumps(commands), encoding="utf-8")
     settings = test_settings.model_copy(update={"lexical_scan_batch_files": batch_size})
     summary = scan_local_repository(tmp_path, session_factory=session_factory, settings=settings)
     assert summary.status == "SUCCEEDED", summary.error
     assert summary.stats.get("lexical_scan_batch_files", 0) == batch_size
-    assert summary.stats["files_by_language"] == {
+    counts = {
         "JAVA": 1, "PYTHON": 3, "C": 3, "CPP": 3, "JAVASCRIPT": 2, "TYPESCRIPT": 2,
     }
+    assert summary.stats["files_by_language"] == ({language: counts[language]} if language else counts)
     with session_factory() as session:
         assert set(session.scalars(select(SymbolRow.language))) == set(summary.stats["files_by_language"])
     url = f"/api/v1/repositories/{summary.repository_id}"
@@ -76,6 +87,8 @@ def test_mixed_checkout_publishes_queryable_dependencies(
         ("ts_entry", "ts_worker", "app.ts", 2),
         ("entry", "target", "JavaExample.java", 1),
     ):
+        if path not in sources:
+            continue
         entry_url = f"{url}/symbols/{symbol(entry)['symbol_id']}"
         result = client.get(f"{entry_url}/dependencies").json()
         call, = result["callees"]
@@ -89,6 +102,8 @@ def test_mixed_checkout_publishes_queryable_dependencies(
         impact = client.get(f"{target_url}/impact").json()
         assert any(item["symbol"]["name"] == entry for item in impact["direct"])
 
+    if "pkg/main.py" not in sources:
+        return
     shadowed_url = f"{url}/symbols/{symbol('shadowed')['symbol_id']}"
     assert not client.get(f"{shadowed_url}/dependencies").json()["callees"]
     search = client.post(f"{url}/search", json={"query": "python worker", "expand_graph": False})
