@@ -5,7 +5,7 @@ source of truth; it explains what the deterministic layers established.
 
 ```text
 ┌──────────────────────────── Layer A — Truth ────────────────────────────┐
-│ ingestion ─► parsers (Tree-sitter) ─► resolvers ─► CCIM ─► storage (PG)  │
+│ ingestion ─► language parsers ─► resolvers ─► CCIM ─► storage (PG)       │
 │                                   static_analysis ─┘   git_intelligence  │
 │                                   graph (NetworkX, rebuilt per revision) │
 └─────────────────────────────────────────────────────────────────────────┘
@@ -25,15 +25,15 @@ source of truth; it explains what the deterministic layers established.
 |---|---|---|
 | `packages/core` | shared | CCIM Pydantic models (`ParsedFile`, `ParsedSymbol`, `ParsedReference`, `GraphNode`, `GraphEdge`), enums, exceptions, settings, logging. No framework imports. |
 | `packages/ingestion` | A | `scanner` (safe walk, hashing, limits), `git` (HEAD/branch/remote via subprocess), `remote` (validated `https` clone), `pipeline` (full scan + revision publication), `service` (register/queue/execute scans). |
-| `packages/parsers` | A | `LanguageParser` protocol and the Tree-sitter Java extractor. Emits syntax facts with `NOT_ATTEMPTED` references; AST node types never leave the package. |
-| `packages/resolvers` | A | `JavaSemanticResolver`: versioned JSON adapter to the JavaParser Symbol Solver worker, maps resolved owner/member/parameter types back to CCIM; keeps lexical results when the worker abstains. `auto` falls back when the worker jar is missing/fails; `javaparser` is strict; `lexical` disables the worker. The fallback resolver handles imports, declared receiver types, arity overloads and `OVERRIDES`. |
+| `packages/parsers` | A | Language adapters emit shared declarations and reference facts. Java, JavaScript, and TypeScript use Tree-sitter; Python uses the standard-library AST; C and C++ use libclang. |
+| `packages/resolvers` | A | Language-specific resolution produces shared graph relationships. Java can use the JavaParser Symbol Solver worker or lexical resolution; Python uses static bindings, JavaScript and TypeScript use explicit relative module bindings, and C/C++ use available compile commands or conservative fallback behavior. |
 | `packages/storage` | A | SQLAlchemy 2 models (`models/core.py`, `models/analysis.py`, `models/llm.py`), store classes (`repositories/core.py`), engine/session factory. SQLite is supported for tests only. |
 | `packages/graph` | A | `RevisionGraph` (MultiDiGraph keyed by edge id), queries (callers/callees/dependencies/dependents/path/impact), metrics, cached `GraphService`. |
-| `packages/static_analysis` | A | Custom Tree-sitter rules → `findings` rows; AI review packet builder (`review.py`). |
+| `packages/static_analysis` | A | Custom rules emit `findings` rows. Some rules use language-neutral metadata; Java-specific syntax rules apply only to Java. |
 | `packages/git_intelligence` | A | `git log --numstat` indexing → `git_commits`/`git_file_changes`; hotspots; history explanation packet. |
 | `packages/chunking`, `packages/embeddings` | B | Symbol-level chunks with graph metadata; `EmbeddingProvider` (`hashing` local, `openai` remote) with content-hash reuse across revisions. |
 | `packages/retrieval` | B | Hybrid search (`hybrid-rrf-v2`), graph expansion, code discovery packet. |
-| `packages/llm` | C | `interfaces` (provider protocol, errors), `providers` (fake, openai over httpx, factory), `tools` (registry + typed tools), `schemas` (evidence packet, strict outputs), `prompts` (versioned), `orchestration` (router, context builder, validators, `QueryService`), `evaluation`. |
+| `packages/llm` | C | Provider adapters, typed tools, evidence and output schemas, versioned prompts, orchestration, validation, and evaluation. |
 | `packages/graph_ml` | research | Type-level feature matrix + edge index export and a non-learned similarity baseline. Not in the query path. |
 | `apps/api` | delivery | Thin FastAPI routes, response schemas, middleware (request id, API key, rate limit). |
 | `apps/worker` | delivery | Optional Celery app running the same `execute_scan` code path. |
@@ -54,6 +54,10 @@ on failure ─► [session 3] revision FAILED, run FAILED (previous ACTIVE untou
 
 Edges are created only for `RESOLVED` targets; unresolved/ambiguous/external call sites remain
 as `symbol_references` rows with provenance (`resolver_name`, `resolver_version`, `evidence`).
+
+Selected-file or folder refreshes read the selected paths from disk and retain stored source
+for the other files. The combined snapshot is resolved again so dependencies from unchanged
+files reflect edits and deletions. Candidate graphs stay unpublished until the scan succeeds.
 
 ## Revision model
 
@@ -83,23 +87,12 @@ as `symbol_references` rows with provenance (`resolver_name`, `resolver_version`
 
 | Concern | Default | Alternative |
 |---|---|---|
-| Database | PostgreSQL (pgvector image) | SQLite in-memory for the test suite only |
+| Database | PostgreSQL (pgvector image) | In-memory or file-backed SQLite for tests |
 | Scan executor | FastAPI `BackgroundTasks` (`SCAN_EXECUTOR=background`) | Celery worker over Redis (`SCAN_EXECUTOR=celery`) |
 | Embeddings | `hashing` (local, deterministic, 256-d) | `openai` embeddings via the same `EmbeddingProvider` interface |
-| LLM | disabled | `fake` (offline) or `openai` (Responses API over httpx, `LLM_BASE_URL` for compatible gateways) |
+| LLM | disabled | `fake` (offline), `openai`, `anthropic`, `gemini`, `ollama`, or `copilot` (VS Code bridge) |
 | Java resolver | `auto` (worker jar when built, otherwise lexical fallback) | `lexical` or strict `javaparser`; Docker builds the jar with Maven/JDK and includes a headless JRE to run it |
 
-## Known limitations
-
-- Java only. Python/TypeScript parsers plug into `packages/parsers/registry.py`.
-- Java semantic resolution uses JavaParser Symbol Solver when the optional worker jar is built;
-  install JDK 17+ and Maven, then build `packages/resolvers/java/worker` (CI does this).
-  `auto` mode still degrades to lexical resolution when the runtime/jar is absent. Reflection,
-  framework DI, lambdas and dynamic dispatch may remain `UNRESOLVED`/`EXTERNAL`. Worker staging
-  is bounded by file-count, source-byte and timeout settings; its JVM heap is capped at 1 GiB.
-- Vector search streams JSON-stored vectors in batches and keeps only the top results in
-  memory. It still computes exact cosine over the entire revision; pgvector ANN is a future
-  option. Lexical search also ranks batches without an arbitrary candidate cutoff.
-- Incremental analysis is partial: embeddings are reused by content hash, but parsing and
-  resolution still run for every file on each scan.
-- PMD/SpotBugs are not integrated (JVM dependency); findings come from the custom rule set.
+Vector search streams stored vectors in batches and ranks them by exact cosine similarity.
+Embeddings are reused by content hash. See the [language coverage guide](../../README.md#dependency-coverage-by-language)
+for resolver behavior and which calls may remain unresolved.

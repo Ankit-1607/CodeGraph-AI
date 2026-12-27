@@ -6,10 +6,11 @@ with cascading deletes from `revisions`. SQLite is used only by the test suite.
 
 ## Migrations
 
-| Revision | Tables |
+| Revision | Tables or schema changes |
 |---|---|
 | `0001_initial` | `repositories`, `revisions`, `analysis_runs`, `files`, `symbols`, `symbol_versions`, `symbol_references`, `edges` |
 | `0002_analysis_tables` | `code_chunks`, `embeddings`, `findings`, `git_commits`, `git_file_changes`, `llm_requests` |
+| `0003_scan_selection` | Adds nullable `analysis_runs.selection` for partial-refresh file and folder paths |
 
 ```bash
 uv run alembic upgrade head        # DATABASE_URL from .env; ALEMBIC_DATABASE_URL overrides
@@ -25,7 +26,7 @@ and then runs a full scan to verify the ORM matches the migrated schema.
 |---|---|---|
 | `repositories` | registered repositories (`remote_url` or dev-only `local_path`) | — |
 | `revisions` | immutable analyzed states: `commit_sha`, `branch_name`, `state ∈ BUILDING/ACTIVE/FAILED/SUPERSEDED`, `analysis_run_id` | `(repository_id, state)` |
-| `analysis_runs` | job lifecycle: `status`, `stage`, timestamps, sanitized `error_code/message`, `stats` JSON | `(repository_id, status)` |
+| `analysis_runs` | job lifecycle: `status`, `stage`, timestamps, sanitized `error_code/message`, `stats` JSON, optional refresh `selection` | `(repository_id, status)` |
 | `files` | per-revision files: normalized `path`, `language`, `content_hash`, `parse_status`, `package`, bounded `content`, `diagnostics` | unique `(revision_id, path)` |
 | `symbols` | stable identity: `stable_key = language:kind:qualified_name[#n]` | unique `(repository_id, stable_key)` |
 | `symbol_versions` | per-revision declaration: names, `signature`, `kind`, `visibility`, line/column range, `content_hash`, bounded `source_text`, `metadata` (modifiers, types, annotations) | unique `(revision_id, symbol_id)`; indexes on qualified name, kind, name, file |
@@ -39,7 +40,7 @@ and then runs a full scan to verify the ORM matches the migrated schema.
 | Table | Purpose |
 |---|---|
 | `code_chunks` | structure-aware chunks (`chunk_type`, `content`, `content_hash`, `chunker_version`, metadata with package/class/signature/dependencies) per symbol version |
-| `embeddings` | vectors per chunk: `embedding_model`, `dimensions`, `vector` (JSON array — portable; pgvector column is the planned upgrade), `content_hash` for reuse across revisions |
+| `embeddings` | vectors per chunk: `embedding_model`, `dimensions`, `vector` (JSON array), `content_hash` for reuse across revisions |
 | `findings` | normalized analyzer output: `source ∈ CUSTOM_RULE/STATIC_ANALYZER/AI_REVIEW`, `tool_name`, `tool_version`, `rule_id`, `severity`, location, `evidence`, `suggestion` |
 | `git_commits` | per-repository commit metadata (`commit_sha`, parents, author identity as recorded by Git, timestamp, subject) |
 | `git_file_changes` | per-commit file changes: `path`, `old_path`, `change_type`, `insertions`, `deletions` |

@@ -42,6 +42,26 @@ jobs:
           DATABASE_URL: postgresql+psycopg://codegraph:ci@localhost:5432/codegraph
         run: uv run python scripts/scan_local_repo.py tests/fixtures/fixture-java-project
 
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tests/e2e/package-lock.json
+      - run: uv sync --locked --python 3.13
+      - run: npm ci --prefix tests/e2e
+      - run: npm exec --prefix tests/e2e -- playwright install --with-deps chromium
+      - run: npm test --prefix tests/e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: tests/e2e/playwright-report/
+
   java-resolver:
     runs-on: ubuntu-latest
     steps:

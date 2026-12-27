@@ -20,10 +20,13 @@ normalized error hierarchy (`LLMDisabledError`, `LLMConfigurationError`, `LLMAut
 |---|---|---|
 | `fake` | `providers/fake.py` | Deterministic; builds grounded, schema-valid output from the packet. Supports scripted outputs/errors for tests. |
 | `openai` | `providers/openai_provider.py` | Responses API over `httpx` (no SDK), `text.format = json_schema (strict)`, `store: false`, retries on 429/5xx/timeouts, `LLM_BASE_URL` for compatible gateways/local models. |
+| `anthropic`, `gemini` | `providers/model_provider.py` | Hosted Claude and Gemini APIs using provider-specific structured requests. |
+| `ollama` | `providers/model_provider.py` | Local model served by Ollama on a loopback address. |
+| `copilot` | `providers/copilot_provider.py` | Local VS Code bridge forwards requests to the model selected in VS Code. |
 
 `providers/factory.py` builds the provider from settings; `LLM_ENABLED=false` or
 `LLM_SOURCE_POLICY=DISABLED` yields `LLMDisabledError` → HTTP 503 with a hint that deterministic
-endpoints remain available.
+endpoints remain available. See the [README](../../README.md) for provider setup and source-sharing controls.
 
 ## Tool registry
 

@@ -29,7 +29,7 @@ Repository → Tree-sitter → CCIM → PostgreSQL → Dependency graph → Retr
 | Retrieval | Lexical + vector search fused with Reciprocal Rank Fusion, graph expansion, structure-aware chunks, deterministic local embeddings (or OpenAI) |
 | Static analysis | Custom Tree-sitter Java rules (complexity, method length, parameters, empty catch, god class, cyclic dependency, syntax errors) normalized into findings |
 | Git intelligence | Commit/file-change indexing, change frequency, churn, hotspots |
-| LLM reasoning | Dependency, symbol, architecture, impact, discovery, review and history explanations — provider abstraction (OpenAI over httpx, fake for tests), typed read-only tool registry, bounded evidence packets, strict JSON schema output, citation validation, source-transmission policy, telemetry |
+| LLM reasoning | Dependency, symbol, architecture, impact, discovery, review and history explanations — configurable hosted, local, VS Code Copilot, or offline demo provider; typed read-only tools, bounded evidence, validated citations, source-transmission policy, and telemetry |
 | Operations | Request ids, optional API-key auth, rate limiting on reasoning endpoints, Dockerfile + Compose (API, worker, PostgreSQL, Redis), CI (lint, tests, migrations against PostgreSQL) |
 
 ## Prerequisites
@@ -55,7 +55,7 @@ mvn -f packages/resolvers/java/worker/pom.xml -DskipTests package
 # JAVA_RESOLVER_MAX_FILES / JAVA_RESOLVER_MAX_SOURCE_BYTES bound worker staging; strict mode errors, auto falls back.
 
 # Index a local repository and print the scan summary
-uv run python scripts/scan_local_repo.py ./path/to/java-project
+uv run python scripts/scan_local_repo.py ./path/to/project
 
 # Run the API
 uv run uvicorn apps.api.main:app --reload
@@ -413,6 +413,47 @@ uv run pytest tests\integration\test_large_postgres_scan.py
 
 The tests use temporary schemas and generated Java sources; no private repository is needed.
 
+### Browser end-to-end tests
+
+Run the Chromium suite from the repository root with Node.js 22 or newer, Git, and `uv`:
+
+```powershell
+uv sync --locked
+npm ci --prefix tests/e2e
+npm exec --prefix tests/e2e -- playwright install chromium
+npm test --prefix tests/e2e
+```
+
+On Linux, use `playwright install --with-deps chromium` to install browser system dependencies
+too. Playwright starts its own loopback server on port 8765 (override with `CODEGRAPH_E2E_PORT`)
+with temporary SQLite storage, generated Git checkouts, and a deterministic fake AI provider.
+It does not use a running Explorer, private repository, or real provider credentials.
+
+The suite covers mixed-language indexing, invalid checkout paths, folder selection and partial
+refresh, search and dependency navigation, index deletion, themes, AI answers and provider
+errors, PDF import, and reviewing, editing, downloading, and revising a diff. It checks that
+applying a diff requires approval and does not overwrite local edits. CI runs it separately
+from pytest; live Copilot and hosted AI are not part of this suite.
+Open the HTML report and failure traces with
+`npm exec --prefix tests/e2e -- playwright show-report tests/e2e/playwright-report`.
+Expand a scenario in the report to see its **Given / When / Then** steps.
+
+#### Writing Gherkin UI scenarios
+
+1. Add a `Scenario` to a `.feature` file under [features/explorer](tests/e2e/features/explorer),
+   or create a new `.feature` file there. Start with `Given` for setup, `When` for a user
+   action, and `Then` for the expected result. Use `Scenario Outline` and `Examples` to
+   run the same flow with different inputs, as in [theme.feature](tests/e2e/features/explorer/theme.feature).
+2. Reuse an existing step by matching its wording from [explorer.steps.js](tests/e2e/steps/explorer.steps.js).
+   Quoted arguments such as `"app"` can vary where the step uses `{string}`. Add a JavaScript
+   step definition under [steps](tests/e2e/steps) only when none matches the behavior.
+3. Run `npm run test:bdd --prefix tests/e2e`. To run one scenario, append
+   `-- --grep "Only the selected folder is searchable"`.
+
+The test command generates Playwright specs from the feature files with `playwright-bdd`.
+Do not edit or commit `.features-gen`. The standard `npm test --prefix tests/e2e` command
+runs both Gherkin scenarios and the existing JavaScript UI tests.
+
 ### Benchmarking Java ingestion
 
 Set `CODEGRAPH_BENCH_POSTGRES_URL` to a `postgresql+psycopg://` test database whose user can
@@ -436,7 +477,7 @@ and 1,200 unresolved calls; the benchmark verified the edited call target and ex
 Measurements were taken on Windows 11, a Core i7-1365U with 32 GB RAM, Python 3.14.5,
 psycopg 3.3.6, and local PostgreSQL 18.6. The baseline is commit `7158508`.
 
-| Phase | Baseline wall | Tuned wall | Baseline graph stage | Tuned graph stage | Baseline peak RSS | Tuned peak RSS |
+| Scan | Baseline wall | Tuned wall | Baseline graph stage | Tuned graph stage | Baseline peak RSS | Tuned peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | First | 127.9 s | 83.0 s | 40.4 s | 28.7 s | 926 MiB | 587 MiB |
 | Unchanged | Cancelled after >12 min | 61.0 s | — | 24.9 s | — | 588 MiB |
