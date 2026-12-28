@@ -94,5 +94,5 @@ files reflect edits and deletions. Candidate graphs stay unpublished until the s
 | Java resolver | `auto` (worker jar when built, otherwise lexical fallback) | `lexical` or strict `javaparser`; Docker builds the jar with Maven/JDK and includes a headless JRE to run it |
 
 Vector search streams stored vectors in batches and ranks them by exact cosine similarity.
-Embeddings are reused by content hash. See the [language coverage guide](../../README.md#dependency-coverage-by-language)
+Embeddings are reused by content hash. See the [language coverage guide](../setup-and-commands.md#dependency-coverage-by-language)
 for resolver behavior and which calls may remain unresolved.
