@@ -11,9 +11,6 @@
 
 Run commands from the repository root unless noted otherwise.
 
-The project specifications, `CODEGRAPH_AI_MASTER_PROJECT_SPEC.md` and
-`CODEGRAPH_AI_LLM_IMPLEMENTATION_ROADMAP.md`, are maintained outside this repository.
-
 ## Prerequisites
 
 - Python 3.12+ (3.14 is used for development; see `.python-version`)
@@ -21,22 +18,42 @@ The project specifications, `CODEGRAPH_AI_MASTER_PROJECT_SPEC.md` and
 - Git
 - PostgreSQL 16+ (Docker Compose provided; a native install also works). Tests use in-memory SQLite.
 - Docker (optional; needed for `docker compose`)
-- JDK 17+ and Maven 3.9+ (optional; required only to build the JavaParser Symbol Solver worker; Docker builds it and includes a headless JRE)
+- JDK 17+ (optional; required only to build or run the JavaParser Symbol Solver worker locally; the included Maven Wrapper downloads Maven 3.9.9 on first use; Docker builds the worker and includes a headless JRE)
 
 ## Quick start
 
 ```bash
 uv sync                                   # creates .venv, installs the project (editable)
 cp .env.example .env                      # set DATABASE_URL (and LLM_* if you want explanations)
-docker compose up -d postgres redis       # or point DATABASE_URL at your own PostgreSQL
+docker compose up -d postgres redis       # make sure docker engine is running in your system or point DATABASE_URL at your own PostgreSQL
 uv run alembic upgrade head               # create the schema
+```
 
-# Optional: enable compiler-backed Java call resolution
-mvn -f packages/resolvers/java/worker/pom.xml -DskipTests package
+For Java repositories, optionally build the compiler-backed resolver **before indexing**.
+It requires JDK 17+; the wrapper downloads Maven 3.9.9 on first use. Choose the command for
+your shell:
+
+```bash
+# Git Bash
+bash packages/resolvers/java/worker/mvnw -f packages/resolvers/java/worker/pom.xml -DskipTests package
+```
+
+```powershell
+# PowerShell
+& .\packages\resolvers\java\worker\mvnw.cmd -f packages\resolvers\java\worker\pom.xml -DskipTests package
+```
+
+The worker is used during Java indexing, not simply to start the API. Without the built jar,
+`JAVA_RESOLVER_MODE=auto` falls back to lexical resolution. If you build it after indexing a
+Java repository, re-index that repository to apply the enhanced resolution.
+
+Continue the quick start by indexing a repository and running the API:
+
+```bash
 # Default JAVA_RESOLVER_MODE=auto uses the worker when the jar exists; otherwise lexical fallback.
 # JAVA_RESOLVER_MAX_FILES / JAVA_RESOLVER_MAX_SOURCE_BYTES bound worker staging; strict mode errors, auto falls back.
 
-# Index a local repository and print the scan summary
+# Index a local repo or skip it and index from webapp
 uv run python scripts/scan_local_repo.py ./path/to/project
 
 # Run the API
@@ -246,13 +263,6 @@ is for local use, not the Compose app profile or a shared deployment.
 The Anthropic adapter uses an API key; it does not reuse a Claude Code login.
 Antigravity sign-in is not supported.
 
-**For build maintainers:** Run `npm --prefix vscode-bridge run package` to produce
-the `.vsix` in `vscode-bridge`. Ship it alongside the CodeGraph application files.
-A future installer should provision the Python dependencies into the app's `.venv`
-and configure PostgreSQL. It can offer to install the VSIX with user consent
-(`code --install-extension <path-to-vsix>`), or give users the VS Code menu instructions
-above. The VSIX is the bridge only; it does not bundle the database or the Python app.
-
 To rerun the offline checks from the application directory:
 
 ```powershell
@@ -425,22 +435,6 @@ Open the HTML report and failure traces with
 `npm exec --prefix tests/e2e -- playwright show-report tests/e2e/playwright-report`.
 Expand a scenario in the report to see its **Given / When / Then** steps.
 
-#### Writing Gherkin UI scenarios
-
-1. Add a `Scenario` to a `.feature` file under [features/explorer](../tests/e2e/features/explorer),
-   or create a new `.feature` file there. Start with `Given` for setup, `When` for a user
-   action, and `Then` for the expected result. Use `Scenario Outline` and `Examples` to
-   run the same flow with different inputs, as in [theme.feature](../tests/e2e/features/explorer/theme.feature).
-2. Reuse an existing step by matching its wording from [explorer.steps.js](../tests/e2e/steps/explorer.steps.js).
-   Quoted arguments such as `"app"` can vary where the step uses `{string}`. Add a JavaScript
-   step definition under [steps](../tests/e2e/steps) only when none matches the behavior.
-3. Run `npm run test:bdd --prefix tests/e2e`. To run one scenario, append
-   `-- --grep "Only the selected folder is searchable"`.
-
-The test command generates Playwright specs from the feature files with `playwright-bdd`.
-Do not edit or commit `.features-gen`. The standard `npm test --prefix tests/e2e` command
-runs both Gherkin scenarios and the existing JavaScript UI tests.
-
 ### Benchmarking Java ingestion
 
 Set `CODEGRAPH_BENCH_POSTGRES_URL` to a `postgresql+psycopg://` test database whose user can
@@ -457,38 +451,6 @@ before removing the schema. Its JSON lines include total wall time (including se
 times, workload counts, and the scan process's peak resident memory, excluding PostgreSQL and
 child processes. Each scan runs in a fresh Python process. Static analysis, local hashing
 embeddings, and Git history are enabled; Java resolution is explicitly lexical.
-
-The 1,200-file workload used 3,523,920 source bytes (3,523,917 after the edit), 13,200
-symbols, 80,400 references, and 91,200 edges. Each completed scan had 76,800 resolved calls
-and 1,200 unresolved calls; the benchmark verified the edited call target and exact locations.
-Measurements were taken on Windows 11, a Core i7-1365U with 32 GB RAM, Python 3.14.5,
-psycopg 3.3.6, and local PostgreSQL 18.6. The baseline is commit `7158508`.
-
-| Scan | Baseline wall | Tuned wall | Baseline graph stage | Tuned graph stage | Baseline peak RSS | Tuned peak RSS |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| First | 127.9 s | 83.0 s | 40.4 s | 28.7 s | 926 MiB | 587 MiB |
-| Unchanged | Cancelled after >12 min | 61.0 s | — | 24.9 s | — | 588 MiB |
-| Edited | Not reached | 71.6 s | — | 24.6 s | — | 596 MiB |
-
-| Stage (seconds) | Baseline first | Tuned first | Tuned unchanged | Tuned edited |
-| --- | ---: | ---: | ---: | ---: |
-| Discovery | 33.524 | 14.481 | 0.704 | 1.589 |
-| Parsing and symbol persistence | 11.378 | 12.919 | 8.445 | 9.871 |
-| Resolution | 0.949 | 0.642 | 0.680 | 1.535 |
-| Graph persistence | 40.399 | 28.710 | 24.872 | 24.578 |
-| Static analysis | 6.888 | 8.218 | 12.815 | 15.576 |
-| Indexing | 33.036 | 16.297 | 12.119 | 16.853 |
-| Git history | 0.374 | 0.471 | 0.264 | 0.386 |
-| Publishing | 0.091 | 0.014 | 0.010 | 0.011 |
-
-First-scan graph time fell 29% and peak RSS fell 37%, exceeding the 25% targets. All
-three tuned scans took 215.6 seconds total, more than 74% below even the elapsed time
-of the two baseline attempts. There is no completed baseline aggregate: the unchanged
-scan was cancelled in static analysis after a PostgreSQL cursor plan repeatedly scanned
-references by revision instead of looking them up by reference primary key. Discovery
-wall time varied on this host; no discovery optimization was made. The tuned path uses
-bounded, transactional PostgreSQL `COPY` for graph writes and reuses the loaded graph
-for static analysis and chunking. All three scans still perform full analysis.
 
 To scan a local checkout without sending source to a remote embedding provider, use a
 dedicated local PostgreSQL database upgraded with `uv run alembic upgrade head`, then run:
@@ -532,25 +494,3 @@ than repeatedly joining the entire revision. Cross-file dependency names are sti
 Run `uv run pytest tests\integration\test_batched_lexical_scan.py` to compare a one-file
 batch scan with the original path, including reference locations, overloaded and inherited
 calls, findings, and chunk contents.
-
-## Repository layout
-
-```text
-apps/api/             FastAPI app, routes (thin), schemas, middleware
-apps/worker/          Celery app (optional executor; same scan code as the API background task)
-packages/core/        CCIM domain models, enums, exceptions, config, logging — no framework deps
-packages/parsers/     Language adapters for Tree-sitter, Python AST, and libclang
-packages/resolvers/   Cross-file resolution with explicit resolution status
-packages/ingestion/   File discovery, Git metadata, remote clone, scan pipeline, scan service
-packages/storage/     SQLAlchemy models and data-access stores
-packages/graph/       NetworkX revision graph, queries, metrics, graph service
-packages/chunking/    Structure-aware chunks        packages/embeddings/  Embedding providers
-packages/retrieval/   Hybrid retrieval (RRF) + code discovery
-packages/static_analysis/  Custom Java rules, findings, AI review packet
-packages/git_intelligence/ Commit indexing, hotspots, history explanation
-packages/llm/         Providers, tools, evidence schemas, prompts, orchestration, evaluation
-packages/graph_ml/    Experimental feature export + non-learned baseline
-migrations/alembic/   Schema migrations          scripts/   Developer CLIs
-tests/                unit/, integration/, api/, fixtures/fixture-java-project
-docs/                 architecture/, api/, decisions/
-```
